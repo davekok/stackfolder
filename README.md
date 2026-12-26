@@ -3,6 +3,8 @@
 A small GTK4 file manager with vertical tabs, a sibling of
 [stackterm](../stackterm).
 
+![StackFolder with two folder bars open on Pictures and 2026, a picture selected and previewed in the details pane](docs/screenshot.png)
+
 The strip on the left holds locations: your home folder and the file system
 root, which stay fixed at the top, and any mounted media (USB sticks and the
 like appear and disappear as they are mounted and unmounted). Selecting one
