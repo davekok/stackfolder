@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=StackFolder
+GenericName=File Manager
+Comment=File manager with vertical tabs and folder bars
+Keywords=files;folders;file manager;browser;tabs;
+TryExec=@BINDIR@/stackfolder
+Exec=@BINDIR@/stackfolder %U
+Icon=@APP_ID@
+Terminal=false
+Categories=GTK;System;Utility;FileManager;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=@APP_ID@

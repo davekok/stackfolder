@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- window -->
+  <rect x="8" y="12" width="112" height="104" rx="14" fill="#353535"/>
+  <!-- tab strip: three stacked tabs, the top one active -->
+  <rect x="15" y="22" width="17" height="15" rx="3.5" fill="#eeeeec"/>
+  <rect x="15" y="43" width="17" height="15" rx="3.5" fill="none" stroke="#a8a8a6" stroke-width="2.5"/>
+  <rect x="15" y="64" width="17" height="15" rx="3.5" fill="none" stroke="#a8a8a6" stroke-width="2.5"/>
+  <!-- three folder bars and the file list, stacked: each rounded card lies on
+       the one before, the middle bar a shade darker -->
+  <rect x="38" y="20" width="74" height="88" rx="6" fill="#262626"/>
+  <rect x="53" y="20" width="59" height="88" rx="6" fill="#1b1b1b"/>
+  <rect x="68" y="20" width="44" height="88" rx="6" fill="#262626"/>
+  <rect x="83" y="20" width="29" height="88" rx="6" fill="#000000"/>
+  <!-- the open folder in each bar, a step lower each time -->
+  <rect x="40" y="44" width="12" height="7" rx="2" fill="#2f6db0"/>
+  <rect x="55" y="58" width="12" height="7" rx="2" fill="#2f6db0"/>
+  <rect x="70" y="72" width="12" height="7" rx="2" fill="#2f6db0"/>
+  <g fill="#6a6a68">
+    <rect x="40" y="32" width="10" height="4" rx="2"/><rect x="40" y="58" width="11" height="4" rx="2"/>
+    <rect x="40" y="68" width="9" height="4" rx="2"/>
+    <rect x="55" y="36" width="11" height="4" rx="2"/><rect x="55" y="46" width="9" height="4" rx="2"/>
+    <rect x="55" y="72" width="10" height="4" rx="2"/>
+    <rect x="70" y="50" width="10" height="4" rx="2"/><rect x="70" y="60" width="11" height="4" rx="2"/>
+    <rect x="70" y="86" width="9" height="4" rx="2"/>
+  </g>
+  <!-- a folder in the file list -->
+  <path d="M88 46 a2 2 0 0 1 2-2 h5 l3 3.5 h8 a2 2 0 0 1 2 2 v13 a2 2 0 0 1-2 2 h-16 a2 2 0 0 1-2-2 z" fill="#ff4f4f"/>
+  <g fill="#eeeeec"><rect x="88" y="74" width="18" height="4" rx="2"/><rect x="88" y="84" width="13" height="4" rx="2"/></g>
+</svg>
