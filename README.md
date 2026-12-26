@@ -1,7 +1,7 @@
 # stackfolder
 
 A small GTK4 file manager with vertical tabs, a sibling of
-[stackterm](../stackterm).
+[stackterm](https://github.com/davekok/stackterm).
 
 ![StackFolder with two folder bars open on Pictures and 2026, a picture selected and previewed in the details pane](docs/screenshot.png)
 
