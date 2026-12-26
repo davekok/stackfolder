@@ -5791,6 +5791,7 @@ static const char *css =
     ".sf-list > listview > row.sf-drop { background: #2d5a8c; }"
     ".sf-sidebar row.sf-drop { color: #ffffff; background: #2d5a8c; }"
     ".sf-dim { color: #9a9a98; }"
+    ".sf-list > listview > row:selected .sf-dim { color: #dcdcda; }"  /* readable on the blue */
     ".sf-link { font-style: italic; }"
     ".sf-status { color: #777775; }"
     ".sf-empty-title { color: #cfcfcd; font-size: 12pt; }"
