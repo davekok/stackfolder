@@ -2925,6 +2925,10 @@ static GtkColumnViewColumn *add_column(GtkColumnView *view, const char *title,
     return col;
 }
 
+/* Space at each side of the file list, so a highlighted row stands clear of
+ * the edges; set on the view itself so the columns fit inside it. */
+#define LIST_INSET 12
+
 /*
  * No column headers: sorting is in the right-click menu, and a grip at the
  * left of each fixed column shows on hover and drags to resize it (in all
@@ -2932,7 +2936,7 @@ static GtkColumnViewColumn *add_column(GtkColumnView *view, const char *title,
  */
 static void cols_place(SfTab *tab)
 {
-    int x = tab->list_width;
+    int x = tab->list_width - LIST_INSET;
     for (int k = 3; k >= 1; k--) {
         x -= col_width[k];
         gtk_widget_set_margin_start(tab->grips[k - 1], MAX(0, x - 4));
@@ -3123,6 +3127,8 @@ static GtkWidget *file_list_new(SfTab *tab)
     tab->view = GTK_COLUMN_VIEW(gtk_column_view_new(NULL));
     gtk_column_view_set_reorderable(tab->view, FALSE);
     gtk_widget_add_css_class(GTK_WIDGET(tab->view), "sf-list");
+    gtk_widget_set_margin_start(GTK_WIDGET(tab->view), LIST_INSET);
+    gtk_widget_set_margin_end(GTK_WIDGET(tab->view), LIST_INSET);
 
     GtkMultiSorter *sorter = gtk_multi_sorter_new();
     gtk_multi_sorter_append(sorter, GTK_SORTER(gtk_custom_sorter_new(folders_first, NULL, NULL)));
@@ -5773,9 +5779,12 @@ static const char *css =
     /* file list: black, like the terminal */
     ".sf-list, .sf-list > listview, .sf-list-area { background: #000000; font-size: 9.5pt; }"
     ".sf-list > listview { padding: 8px 0; }"
+    ".sf-list > listview > row { border-radius: 8px; }"
     ".sf-list > listview > row > cell { padding: 12px 14px; }"
     ".sf-list > listview > row:hover { background: #161616; }"
-    ".sf-list > listview > row:selected { background: #24466e; }"
+    /* the same blue as the folder bars' highlight */
+    ".sf-list > listview > row:selected, .sf-list > listview > row:selected:hover"
+    "  { background: #2f6db0; color: #ffffff; }"
     ".sf-colgrip > box { min-width: 1px; background: transparent; }"
     ".sf-colgrip:hover > box { background: #6a6a6a; }"
     ".sf-drop { background: #2d5a8c; border-radius: 5px; }"
