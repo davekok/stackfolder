@@ -1,12 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <!-- two folders stacked, as the folder bars stack: the bars' blue behind,
-       the file list's red in front, a clear gap between them -->
+       the file list's red in front, a clear gap between them, on a black
+       rounded frame like the file list's -->
   <defs>
     <mask id="gap" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="128">
       <rect width="128" height="128" fill="#fff"/>
       <path d="M6 52a10 10 0 0 1 10-10h26.64a5 5 0 0 1 4 2l5 6h36.36a10 10 0 0 1 10 10v56a10 10 0 0 1-10 10h-72a10 10 0 0 1-10-10z" stroke="#000" stroke-width="10" stroke-linejoin="round"/>
     </mask>
   </defs>
-  <path d="M32 18a10 10 0 0 1 10-10h25.8a5 5 0 0 1 4 2l5 6h35.2a10 10 0 0 1 10 10v52a10 10 0 0 1-10 10h-70a10 10 0 0 1-10-10z" fill="#3a7bd0" mask="url(#gap)"/>
-  <path d="M6 52a10 10 0 0 1 10-10h26.64a5 5 0 0 1 4 2l5 6h36.36a10 10 0 0 1 10 10v56a10 10 0 0 1-10 10h-72a10 10 0 0 1-10-10z" fill="#ff4f4f"/>
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="#000"/>
+  <g transform="translate(64 64) scale(0.74) translate(-64 -67)">
+    <path d="M32 18a10 10 0 0 1 10-10h25.8a5 5 0 0 1 4 2l5 6h35.2a10 10 0 0 1 10 10v52a10 10 0 0 1-10 10h-70a10 10 0 0 1-10-10z" fill="#3a7bd0" mask="url(#gap)"/>
+    <path d="M6 52a10 10 0 0 1 10-10h26.64a5 5 0 0 1 4 2l5 6h36.36a10 10 0 0 1 10 10v56a10 10 0 0 1-10 10h-72a10 10 0 0 1-10-10z" fill="#ff4f4f"/>
+  </g>
 </svg>
