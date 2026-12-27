@@ -4,7 +4,7 @@
        white stripe for the name; on a black rounded frame -->
   <rect x="4" y="4" width="120" height="120" rx="26" fill="#000"/>
   <path d="M18 38a8 8 0 0 1 8-8h21a4 4 0 0 1 3.2 1.6l4.8 6.4h47a8 8 0 0 1 8 8v48a8 8 0 0 1-8 8h-76a8 8 0 0 1-8-8z"
-        fill="#000" stroke="#8a8a88" stroke-width="4" stroke-linejoin="round"/>
+        fill="#000" stroke="#8a8a88" stroke-width="8" stroke-linejoin="round"/>
   <g fill="none" stroke="#ff4f4f" stroke-width="2.5">
     <rect x="31.25" y="52.25" width="9.5" height="9.5" rx="2"/>
     <rect x="31.25" y="66.25" width="9.5" height="9.5" rx="2"/>
