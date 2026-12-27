@@ -139,8 +139,7 @@ items selected, ShowItemProperties does the same, the details pane showing
 their properties. `make install` puts a D-Bus service file in
 `~/.local/share/dbus-1/services/`, so D-Bus starts StackFolder for these
 rather than another file manager. While another file manager holds the
-service (a `Thunar --daemon`, say), StackFolder takes it over when that one
-quits.
+service, StackFolder takes it over when that one quits.
 
 ## License
 
