@@ -10,7 +10,7 @@ CFLAGS += -Wall -Wextra -DVERSION=\"$(VERSION)\" $(shell pkg-config --cflags $(P
 LDLIBS += $(shell pkg-config --libs $(PKGS)) -lm
 
 stackfolder: main.c Makefile
-	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS) $(LDFLAGS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(LDFLAGS) $(LDLIBS)
 
 # The desktop file must be named after the app ID: on Wayland, panels and
 # docks find a window's icon through it.
@@ -25,11 +25,14 @@ install: stackfolder
 	done
 	sed -e 's|@BINDIR@|$(PREFIX)/bin|' org.freedesktop.FileManager1.service.in > org.freedesktop.FileManager1.service
 	install -Dm644 org.freedesktop.FileManager1.service \
-	    $(DESTDIR)$(PREFIX)/share/dbus-1/services/org.freedesktop.FileManager1.service
-	-update-desktop-database -q $(DESTDIR)$(PREFIX)/share/applications 2>/dev/null
+	    $(DESTDIR)$(PREFIX)/share/dbus-1/services/$(APP_ID).FileManager1.service
+	# caches are for installs on this machine; a package's triggers do its own
+	if [ -z "$(DESTDIR)" ]; then \
+	    update-desktop-database -q $(PREFIX)/share/applications 2>/dev/null || true; \
+	fi
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/share/dbus-1/services/org.freedesktop.FileManager1.service
+	rm -f $(DESTDIR)$(PREFIX)/share/dbus-1/services/$(APP_ID).FileManager1.service
 	rm -f $(DESTDIR)$(PREFIX)/bin/stackfolder \
 	      $(DESTDIR)$(PREFIX)/share/applications/$(APP_ID).desktop \
 	      $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP_ID).svg

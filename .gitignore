@@ -2,3 +2,9 @@ stackfolder
 nl.davekok.StackFolder.desktop
 org.freedesktop.FileManager1.service
 .idea/
+debian/.debhelper/
+debian/stackfolder/
+debian/files
+debian/*.substvars
+debian/debhelper-build-stamp
+debian/*.debhelper.log
