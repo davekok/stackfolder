@@ -9,13 +9,15 @@ The strip on the left holds locations: your home folder and the file system
 root, which stay fixed at the top, and any mounted media (USB sticks and the
 like appear and disappear as they are mounted and unmounted). Selecting one
 lists its files with icon, name, type, size and modification date on a black
-background, without column headers: right-click a column to sort by it,
+background (the top one selected, so its details show; an empty folder leaves
+the details pane blank), without column headers: right-click a column to sort by it,
 ascending or descending, and hover between two columns to find a grip that resizes them. Selecting a
 file shows its details on the right, with a preview below them that fills the
 rest of the pane: images, text and code (scrollable, with syntax highlighting),
 video and audio, a
-hex dump of the start of binary files, and for a folder a plain list of
-what is in it, icon and name. When a file can be shown more than one
+hex dump of the start of binary files, and for a folder its contents as
+icons with their names beneath; double-click one to open that folder with it
+selected. When a file can be shown more than one
 way, tabs above the preview switch between them (an SVG shows Image and Text,
 a PNG Image and Hex); the most specific view comes first. Scroll over an
 image to zoom in around the pointer, drag to pan, double-click to fit it again.
@@ -51,7 +53,8 @@ button) closes the last bar, bringing hidden bars back into view; it stops at
 the tab's starting folder. Each tab keeps its own bars; double-click a tab to
 send it back to where it
 started. Middle-click a folder, in the list or a bar, to open it as a new tab
-and switch to it.
+and switch to it. There is only ever one window: launching StackFolder again
+brings it to the front, adding a tab for each folder given.
 
 The path on the left of the title bar is a location field: click it or press
 Ctrl+L to edit it. Enter goes there (a file opens its folder with the file
@@ -86,7 +89,8 @@ kept in `~/.config/stackfolder/settings.ini`.
 
     su -c 'apt install build-essential pkg-config libgtk-4-dev libgtksourceview-5-dev'
     make
-    ./stackfolder [FOLDER...]
+    ./stackfolder [FOLDER...]   # one tab each; a running StackFolder
+                                # opens them in its window
     make install        # to ~/.local: binary, .desktop file and icon
                         # (PREFIX=/usr/local to change)
 
@@ -98,7 +102,8 @@ installed.
 | Keys                        | Action                              |
 |-----------------------------|-------------------------------------|
 | Ctrl+T                      | New (empty) tab                     |
-| Ctrl+W                      | Close tab                           |
+| Ctrl+D                      | Close tab                           |
+| Ctrl+W                      | Close window                        |
 | Ctrl+PgUp / Ctrl+PgDn       | Previous / next tab                 |
 | Ctrl+Shift+PgUp / PgDn      | Move tab up / down                  |
 | Alt+1 … Alt+9               | Go to tab 1–9                       |

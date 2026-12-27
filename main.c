@@ -107,6 +107,9 @@ typedef struct {
     GtkWidget   *detail_grid;
     GCancellable *detail_cancel;
     gboolean     pending_wait; /* pending_select is coming: keep waiting for it */
+    gboolean     pending_load; /* ... or until the folder now loading has loaded */
+    gboolean     select_first; /* select the top item once the folder has loaded */
+    GtkWidget   *facts_scroller; /* the details' top half, hidden with the preview when blank */
     GPtrArray   *sel_files;   /* GFile*: the selection, to keep it when rows are replaced */
     GtkWidget   *new_row;     /* "New file/folder" below the list */
     gboolean     creating;    /* the details pane is a form for a new item */
@@ -185,6 +188,7 @@ static void on_drag_begin(GtkDragSource *src, GdkDrag *drag, SfTab *tab);
 static void tab_refresh(SfTab *tab, GFile *select);
 static void update_title(SfWindow *st);
 static void details_update(SfTab *tab);
+static void details_set_blank(SfTab *tab, gboolean blank);
 static void path_edit_start(SfWindow *st);
 static void path_edit_end(SfWindow *st);
 static void bars_apply_width(SfWindow *st);
@@ -202,6 +206,7 @@ static GtkWidget *glyph_new(Glyph glyph);
 static void actions_update(SfWindow *st);
 static void list_try_select(SfTab *tab);
 static void list_select_soon(SfTab *tab, GFile *file);
+static void list_select_top(SfTab *tab);
 static void tab_apply_sort(SfTab *tab);
 static void tab_reinsert(SfTab *tab, GtkListBox *box, int pos);
 
@@ -1239,12 +1244,18 @@ static void tab_set_trail(SfTab *tab, GPtrArray *trail, GFile *select)
     tab_refresh(tab, select);
 }
 
-/* Double-click on a folder in the list: open it in a new bar. */
-static void tab_open_folder(SfTab *tab, GFile *folder)
+/* Double-click on a folder in the list: open it in a new bar, selecting
+ * select in it once it has loaded, if given. */
+static void tab_open_folder_at(SfTab *tab, GFile *folder, GFile *select)
 {
     GPtrArray *trail = trail_copy(tab->trail);
     g_ptr_array_add(trail, g_object_ref(folder));
-    tab_set_trail(tab, trail, NULL);
+    tab_set_trail(tab, trail, select);
+}
+
+static void tab_open_folder(SfTab *tab, GFile *folder)
+{
+    tab_open_folder_at(tab, folder, NULL);
 }
 
 /* Click on a folder in a bar: switch to it, closing the bars to its right. */
@@ -2996,6 +3007,20 @@ static void list_select_soon(SfTab *tab, GFile *file)
     list_try_select(tab);
 }
 
+/* A folder opened: its top item selected (and so in the details), if any. */
+static void list_select_top(SfTab *tab)
+{
+    tab->select_first = FALSE;
+    GtkSelectionModel *sel = GTK_SELECTION_MODEL(tab->selection);
+    if (g_list_model_get_n_items(tab->sorted) == 0) {
+        gtk_selection_model_unselect_all(sel);
+        details_update(tab);  /* blank: there is nothing to show */
+        return;
+    }
+    gtk_column_view_scroll_to(tab->view, 0, NULL,
+                              GTK_LIST_SCROLL_SELECT | GTK_LIST_SCROLL_FOCUS, NULL);
+}
+
 static void list_try_select(SfTab *tab)
 {
     if (!tab->pending_select)
@@ -3013,7 +3038,8 @@ static void list_try_select(SfTab *tab)
             return;
         }
     }
-    if (!tab->pending_wait && !gtk_directory_list_is_loading(tab->dirlist))
+    if (!tab->pending_wait && !tab->pending_load &&
+        !gtk_directory_list_is_loading(tab->dirlist))
         g_clear_object(&tab->pending_select);  /* it is not there */
 }
 
@@ -3031,9 +3057,14 @@ static void list_update_status(SfTab *tab)
 
 static void on_list_loading(GtkDirectoryList *dl, GParamSpec *pspec, SfTab *tab)
 {
-    (void)dl; (void)pspec;
+    (void)pspec;
     if (!tab_live(tab))
         return;
+    if (!gtk_directory_list_is_loading(dl)) {
+        tab->pending_load = FALSE;  /* loaded: what is not there now is not coming */
+        if (tab->select_first && !tab->pending_select)
+            list_select_top(tab);
+    }
     list_try_select(tab);
     list_update_status(tab);
 }
@@ -3041,7 +3072,6 @@ static void on_list_loading(GtkDirectoryList *dl, GParamSpec *pspec, SfTab *tab)
 static void on_list_items_changed(GListModel *model, guint pos, guint removed,
                                   guint added, SfTab *tab)
 {
-    (void)removed;
     if (!tab_live(tab))
         return;
     /* a selected file that changed comes back as a new row, unselected:
@@ -3065,6 +3095,11 @@ static void on_list_items_changed(GListModel *model, guint pos, guint removed,
     }
     list_try_select(tab);
     list_update_status(tab);
+    /* with nothing selected the pane is blank only while the folder is empty */
+    guint n = g_list_model_get_n_items(model);
+    if (!tab->select_first && selected_count(tab) == 0 &&
+        (n == 0) != (n + removed - added == 0))
+        details_update(tab);
 }
 
 static void on_selection_changed(GtkSelectionModel *model, guint pos, guint n, SfTab *tab)
@@ -3329,38 +3364,88 @@ static int entry_compare(gconstpointer a, gconstpointer b, gpointer data)
     return name_compare(*(GFileInfo *const *)a, *(GFileInfo *const *)b, data);
 }
 
-/* A folder's contents in the preview: icon and name, nothing more. */
-static GtkWidget *folder_preview_new(GPtrArray *entries, int count)
+#define FOLDER_ICON_SIZE 48
+
+/*
+ * Double-click on a tile: show the previewed folder in the list, with the
+ * tile's item selected (and so previewed). The folder is the list's own
+ * when nothing is selected, otherwise one of its subfolders.
+ */
+static void on_folder_tile_activated(GtkFlowBox *box, GtkFlowBoxChild *child, SfTab *tab)
 {
-    GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_add_css_class(list, "sf-folder-preview");
+    if (!tab_live(tab))
+        return;
+    GFile *folder = g_object_get_data(G_OBJECT(box), "sf-folder");
+    GFile *item = g_object_get_data(G_OBJECT(child), "sf-file");
+    if (!folder || !item)
+        return;
+    /* navigating replaces this preview: hold on to what it gave us */
+    folder = g_object_ref(folder);
+    item = g_object_ref(item);
+    if (files_equal(folder, tab_dir(tab))) {
+        gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(tab->selection));
+        list_select_soon(tab, item);
+    } else {
+        tab_open_folder_at(tab, folder, item);
+    }
+    gtk_widget_grab_focus(GTK_WIDGET(tab->view));
+    g_object_unref(item);
+    g_object_unref(folder);
+}
+
+/* A folder's contents in the preview: icon tiles with the name beneath. */
+static GtkWidget *folder_preview_new(SfTab *tab, GFile *folder, GPtrArray *entries, int count)
+{
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(box, "sf-folder-preview");
+    GtkWidget *grid = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(grid), GTK_SELECTION_NONE);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(grid), TRUE);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(grid), 64);
+    gtk_flow_box_set_activate_on_single_click(GTK_FLOW_BOX(grid), FALSE);
+    gtk_widget_set_valign(grid, GTK_ALIGN_START);
+    gtk_widget_set_can_focus(grid, FALSE);
+    g_object_set_data_full(G_OBJECT(grid), "sf-folder", g_object_ref(folder), g_object_unref);
+    g_signal_connect(grid, "child-activated", G_CALLBACK(on_folder_tile_activated), tab);
     for (guint i = 0; i < entries->len; i++) {
         GFileInfo *info = g_ptr_array_index(entries, i);
-        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_widget_add_css_class(row, "sf-folder-entry");
+        GtkWidget *tile = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_widget_add_css_class(tile, "sf-folder-entry");
         GtkWidget *icon = gtk_image_new();
-        gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
-        set_file_icon(icon, info, 16);
-        GtkWidget *name = gtk_label_new(g_file_info_get_display_name(info));
-        gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
-        gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_MIDDLE);
-        gtk_widget_set_hexpand(name, TRUE);
-        gtk_box_append(GTK_BOX(row), icon);
-        gtk_box_append(GTK_BOX(row), name);
-        gtk_box_append(GTK_BOX(list), row);
+        gtk_image_set_pixel_size(GTK_IMAGE(icon), FOLDER_ICON_SIZE);
+        set_file_icon(icon, info, FOLDER_ICON_SIZE);
+        const char *display = g_file_info_get_display_name(info);
+        GtkWidget *name = gtk_label_new(display);
+        gtk_label_set_justify(GTK_LABEL(name), GTK_JUSTIFY_CENTER);
+        gtk_label_set_wrap(GTK_LABEL(name), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(name), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_lines(GTK_LABEL(name), 2);
+        gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+        gtk_label_set_width_chars(GTK_LABEL(name), 10);
+        gtk_label_set_max_width_chars(GTK_LABEL(name), 10);
+        gtk_widget_set_valign(name, GTK_ALIGN_START);
+        gtk_widget_set_tooltip_text(tile, display);
+        gtk_box_append(GTK_BOX(tile), icon);
+        gtk_box_append(GTK_BOX(tile), name);
+        gtk_flow_box_append(GTK_FLOW_BOX(grid), tile);
+        GtkWidget *child = gtk_widget_get_parent(tile);
+        gtk_widget_set_can_focus(child, FALSE);
+        g_object_set_data_full(G_OBJECT(child), "sf-file",
+                               g_file_get_child(folder, g_file_info_get_name(info)),
+                               g_object_unref);
     }
+    gtk_box_append(GTK_BOX(box), grid);
     if (count > (int)entries->len) {
         char *s = g_strdup_printf("… and %d more", count - (int)entries->len);
         GtkWidget *more = gtk_label_new(s);
         g_free(s);
-        gtk_label_set_xalign(GTK_LABEL(more), 0.0f);
         gtk_widget_add_css_class(more, "sf-folder-more");
-        gtk_box_append(GTK_BOX(list), more);
+        gtk_box_append(GTK_BOX(box), more);
     }
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), list);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), box);
     gtk_widget_set_vexpand(scroller, TRUE);
     gtk_widget_set_hexpand(scroller, TRUE);
     gtk_widget_set_overflow(scroller, GTK_OVERFLOW_HIDDEN);
@@ -3909,7 +3994,6 @@ static GtkWidget *preview_text_new(const char *text, gboolean wrap,
 
 static void on_preview_done(GObject *source, GAsyncResult *res, gpointer data)
 {
-    (void)source;
     SfTab *tab = data;
     GError *err = NULL;
     PreviewResult *r = g_task_propagate_pointer(G_TASK(res), &err);
@@ -3962,7 +4046,7 @@ static void on_preview_done(GObject *source, GAsyncResult *res, gpointer data)
     }
     if (nv == 0 && r->count > 0 && r->entries) {
         g_object_set_data(G_OBJECT(tab->preview), "sf-caption", NULL);
-        preview_set(tab, folder_preview_new(r->entries, r->count));
+        preview_set(tab, folder_preview_new(tab, G_FILE(source), r->entries, r->count));
     } else if (nv == 0 && r->count >= 0) {
         GtkWidget *caption = g_object_get_data(G_OBJECT(tab->preview), "sf-caption");
         if (caption) {
@@ -5051,6 +5135,7 @@ static void create_start(SfTab *tab)
     details_clear_apps(tab);
     name_set_target(tab, NULL);
     tab->creating = TRUE;
+    details_set_blank(tab, FALSE);  /* an empty folder's blank pane becomes the form */
     tab->create_busy = FALSE;
     tab->create_dir = TRUE;
     gtk_widget_add_css_class(tab->new_row, "sf-active");
@@ -5404,6 +5489,13 @@ static void details_fill_many(SfTab *tab, GPtrArray *infos)
 }
 
 /* Details of the selected file, or of the folder itself when none is. */
+/* An empty pane, no name, facts or preview: nothing is selected or there. */
+static void details_set_blank(SfTab *tab, gboolean blank)
+{
+    gtk_widget_set_visible(tab->facts_scroller, !blank);
+    gtk_widget_set_visible(tab->preview, !blank);
+}
+
 static void details_update(SfTab *tab)
 {
     if (delete_confirming(tab))
@@ -5419,6 +5511,19 @@ static void details_update(SfTab *tab)
     }
     tab->detail_cancel = g_cancellable_new();
     GPtrArray *infos = selected_infos(tab);
+    /* nothing selected: blank while the folder loads (its top item is coming)
+     * or when it is empty; otherwise the folder itself */
+    gboolean blank = infos->len == 0 &&
+        (tab->select_first || gtk_directory_list_is_loading(tab->dirlist) ||
+         g_list_model_get_n_items(tab->sorted) == 0);
+    details_set_blank(tab, blank);
+    if (blank) {
+        details_clear_apps(tab);
+        name_set_target(tab, NULL);
+        preview_set(tab, NULL);
+        g_ptr_array_unref(infos);
+        return;
+    }
     if (infos->len > 1) {
         details_fill_many(tab, infos);
         details_reflow(tab);
@@ -5614,7 +5719,7 @@ static GtkWidget *details_new(SfTab *tab)
 
     /* in a scroller: wrapping labels would otherwise ask for a huge minimum
      * height, and a long list of facts still fits */
-    GtkWidget *facts_scroller = gtk_scrolled_window_new();
+    GtkWidget *facts_scroller = tab->facts_scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(facts_scroller),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(facts_scroller), TRUE);
@@ -5669,12 +5774,18 @@ static void tab_refresh(SfTab *tab, GFile *select)
     bars_sync(tab);
     g_set_object(&tab->pending_select, select);
     tab->pending_wait = FALSE;  /* the folder is loading: it is there or not */
+    tab->pending_load = FALSE;
+    tab->select_first = FALSE;
     g_clear_pointer(&tab->sel_files, g_ptr_array_unref);  /* another folder's */
     GFile *dir = tab_dir(tab);
     if (!files_equal(gtk_directory_list_get_file(tab->dirlist), dir)) {
+        /* the list only says it is loading once it has started: wait for that,
+         * then select what was asked for, or else the top item */
+        tab->pending_load = select != NULL;
+        tab->select_first = select == NULL;
         gtk_directory_list_set_file(tab->dirlist, dir);
     } else if (!select) {
-        gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(tab->selection));
+        list_select_top(tab);
     }
     list_try_select(tab);
     list_update_status(tab);
@@ -6738,6 +6849,7 @@ static void on_path_click(GtkGestureClick *g, int n, double x, double y, SfWindo
 
 SHORTCUT(sc_new_tab)    { UNUSED; tab_new_empty(data); return TRUE; }
 SHORTCUT(sc_close_tab)  { UNUSED; tab_close(current_tab(data)); return TRUE; }
+SHORTCUT(sc_close_win)  { UNUSED; gtk_window_close(((SfWindow *)data)->window); return TRUE; }
 SHORTCUT(sc_next_tab)   { UNUSED; select_relative(data, +1); return TRUE; }
 SHORTCUT(sc_prev_tab)   { UNUSED; select_relative(data, -1); return TRUE; }
 SHORTCUT(sc_move_down)  { UNUSED; tab_move(current_tab(data), +1); return TRUE; }
@@ -6805,7 +6917,8 @@ static void install_shortcuts(SfWindow *st)
     gtk_event_controller_set_propagation_phase(c, GTK_PHASE_CAPTURE);
 
     add_shortcut(sc, "<Control>t",                sc_new_tab, st, NULL);
-    add_shortcut(sc, "<Control>w",                sc_close_tab, st, NULL);
+    add_shortcut(sc, "<Control>w",                sc_close_win, st, NULL);
+    add_shortcut(sc, "<Control>d",                sc_close_tab, st, NULL);
     add_shortcut(sc, "<Control>Page_Down",        sc_next_tab, st, NULL);
     add_shortcut(sc, "<Control>Page_Up",          sc_prev_tab, st, NULL);
     add_shortcut(sc, "<Control><Shift>Page_Down", sc_move_down, st, NULL);
@@ -7236,8 +7349,11 @@ static const char *css =
     ".sf-preview { padding: 12px 12px 12px 12px; }"
     ".sf-preview-frame { border-radius: 12px; background: #0a0a0a; }"
     ".sf-folder-preview { padding: 10px 6px; }"
-    ".sf-folder-entry { padding: 3px 8px; color: #c8c8c6; }"
-    ".sf-folder-more { padding: 6px 8px; color: #6e6e6c; }"
+    ".sf-folder-preview flowboxchild { padding: 0; border-radius: 8px; }"
+    ".sf-folder-preview flowboxchild:hover { background: rgba(255,255,255,0.04); }"
+    ".sf-folder-preview flowboxchild:active { background: rgba(255,255,255,0.08); }"
+    ".sf-folder-entry { padding: 8px 4px; color: #c8c8c6; font-size: 9pt; }"
+    ".sf-folder-more { padding: 10px 8px 4px 8px; color: #6e6e6c; }"
     /* space at the top and bottom that stays put while the text scrolls */
     ".sf-preview-textframe { padding: 10px 0; }"
     ".sf-preview-text, .sf-preview-text > text { font-size: 8.5pt; background: #0a0a0a; color: #cfcfcd; }"
@@ -7466,22 +7582,43 @@ static SfWindow *window_new(GtkApplication *app)
 
 /* ------------------------------------------------------------------ */
 
+/* There is only ever one window: a new launch comes back to it. */
+static SfWindow *main_window(GtkApplication *app)
+{
+    for (GList *l = gtk_application_get_windows(app); l; l = l->next) {
+        SfWindow *st = g_object_get_data(G_OBJECT(l->data), "sf-window");
+        if (st && gtk_widget_get_visible(GTK_WIDGET(st->window)))
+            return st;
+    }
+    return NULL;
+}
+
 static void on_activate(GtkApplication *app, gpointer data)
 {
     (void)data;
-    SfWindow *st = window_new(app);
+    SfWindow *st = main_window(app);
+    if (st) {
+        gtk_window_present(st->window);
+        return;
+    }
+    st = window_new(app);
     add_default_tabs(st);
     select_tab(tab_at(st, 0));
     gtk_window_present(st->window);
 }
 
-/* stackfolder DIR...: the usual tabs, plus one per folder given (a file
- * given opens its folder with the file selected). */
+/* stackfolder DIR...: a tab per folder given (a file given opens its folder
+ * with the file selected), in the one window, made with the usual tabs if
+ * there is none yet. */
 static void on_open(GApplication *app, GFile **files, int n, const char *hint, gpointer data)
 {
     (void)hint; (void)data;
-    SfWindow *st = window_new(GTK_APPLICATION(app));
-    add_default_tabs(st);
+    SfWindow *st = main_window(GTK_APPLICATION(app));
+    gboolean fresh = st == NULL;
+    if (fresh) {
+        st = window_new(GTK_APPLICATION(app));
+        add_default_tabs(st);
+    }
     SfTab *first = NULL;
     for (int i = 0; i < n; i++) {
         GFileType type = g_file_query_file_type(files[i], G_FILE_QUERY_INFO_NONE, NULL);
@@ -7492,7 +7629,10 @@ static void on_open(GApplication *app, GFile **files, int n, const char *hint, g
         if (!first)
             first = tab;
     }
-    select_tab(first ? first : tab_at(st, 0));
+    if (first)
+        select_tab(first);
+    else if (fresh)
+        select_tab(tab_at(st, 0));
     gtk_window_present(st->window);
 }
 
