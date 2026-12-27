@@ -7607,16 +7607,19 @@ static void on_activate(GtkApplication *app, gpointer data)
     gtk_window_present(st->window);
 }
 
-/* stackfolder DIR...: a tab per folder given (a file given opens its folder
- * with the file selected), in the one window, made with the usual tabs if
- * there is none yet. */
-static void on_open(GApplication *app, GFile **files, int n, const char *hint, gpointer data)
+/*
+ * A tab per file in the one window, made with the usual tabs if there is
+ * none yet. A folder opens as itself, unless select is set: then, as a file
+ * always does, it opens its parent with it selected. startup_id, if any, is
+ * the activation token of whoever asked, so the window may come to the front.
+ */
+static void show_files(GtkApplication *app, GFile **files, int n, gboolean select,
+                       const char *startup_id)
 {
-    (void)hint; (void)data;
-    SfWindow *st = main_window(GTK_APPLICATION(app));
+    SfWindow *st = main_window(app);
     gboolean fresh = st == NULL;
     if (fresh) {
-        st = window_new(GTK_APPLICATION(app));
+        st = window_new(app);
         add_default_tabs(st);
     }
     SfTab *first = NULL;
@@ -7625,7 +7628,7 @@ static void on_open(GApplication *app, GFile **files, int n, const char *hint, g
         if (type == G_FILE_TYPE_UNKNOWN)
             continue;
         SfTab *tab = tab_new(st, TAB_EMPTY, NULL, NULL, NULL, TRUE);
-        tab_go(tab, files[i], type == G_FILE_TYPE_DIRECTORY);
+        tab_go(tab, files[i], type == G_FILE_TYPE_DIRECTORY && !select);
         if (!first)
             first = tab;
     }
@@ -7633,7 +7636,93 @@ static void on_open(GApplication *app, GFile **files, int n, const char *hint, g
         select_tab(first);
     else if (fresh)
         select_tab(tab_at(st, 0));
+    if (startup_id && *startup_id)
+        gtk_window_set_startup_id(st->window, startup_id);
     gtk_window_present(st->window);
+}
+
+/* stackfolder DIR...: a tab per folder given (a file given opens its folder
+ * with the file selected) */
+static void on_open(GApplication *app, GFile **files, int n, const char *hint, gpointer data)
+{
+    (void)hint; (void)data;
+    show_files(GTK_APPLICATION(app), files, n, FALSE, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* org.freedesktop.FileManager1                                       */
+
+/*
+ * The file manager service apps use for "Show in folder" (Firefox's
+ * downloads, for one). ShowFolders opens folders; ShowItems opens the
+ * folders holding the items, with the items selected; ShowItemProperties
+ * does the same, the details pane showing their properties.
+ */
+#define FM_NAME "org.freedesktop.FileManager1"
+#define FM_PATH "/org/freedesktop/FileManager1"
+
+static const char fm_xml[] =
+    "<node><interface name='org.freedesktop.FileManager1'>"
+    "<method name='ShowFolders'>"
+    "<arg type='as' name='URIs' direction='in'/><arg type='s' name='StartupId' direction='in'/>"
+    "</method>"
+    "<method name='ShowItems'>"
+    "<arg type='as' name='URIs' direction='in'/><arg type='s' name='StartupId' direction='in'/>"
+    "</method>"
+    "<method name='ShowItemProperties'>"
+    "<arg type='as' name='URIs' direction='in'/><arg type='s' name='StartupId' direction='in'/>"
+    "</method>"
+    "</interface></node>";
+
+static void fm_call(GDBusConnection *c, const char *sender, const char *path,
+                    const char *iface, const char *method, GVariant *params,
+                    GDBusMethodInvocation *inv, gpointer app)
+{
+    (void)c; (void)sender; (void)path; (void)iface;
+    const char **uris, *startup_id;
+    g_variant_get(params, "(^a&s&s)", &uris, &startup_id);
+    int n = g_strv_length((char **)uris);
+    GFile **files = g_new0(GFile *, n + 1);
+    for (int i = 0; i < n; i++)
+        files[i] = g_file_new_for_commandline_arg(uris[i]);  /* URIs and paths alike */
+    show_files(app, files, n, strcmp(method, "ShowFolders") != 0, startup_id);
+    for (int i = 0; i < n; i++)
+        g_object_unref(files[i]);
+    g_free(files);
+    g_free(uris);
+    g_dbus_method_invocation_return_value(inv, NULL);
+}
+
+static void on_fm_lost(GDBusConnection *c, const char *name, gpointer data)
+{
+    (void)c; (void)data;
+    g_message("%s belongs to another file manager; StackFolder takes it over when that quits",
+              name);
+}
+
+/* Only in the first instance, the one that keeps running */
+static void on_startup(GApplication *app, gpointer data)
+{
+    (void)data;
+    GDBusConnection *bus = g_application_get_dbus_connection(app);
+    if (!bus)
+        return;
+    static const GDBusInterfaceVTable vtable = { fm_call, NULL, NULL, { 0 } };
+    GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(fm_xml, NULL);
+    GError *err = NULL;
+    if (!g_dbus_connection_register_object(bus, FM_PATH, info->interfaces[0], &vtable,
+                                           app, NULL, &err)) {
+        g_warning("%s: %s", FM_NAME, err->message);
+        g_error_free(err);
+    }
+    g_dbus_node_info_unref(info);
+    /* replace another file manager if it lets us; else wait until it quits */
+    g_bus_own_name_on_connection(bus, FM_NAME, G_BUS_NAME_OWNER_FLAGS_REPLACE |
+                                 G_BUS_NAME_OWNER_FLAGS_ALLOW_REPLACEMENT,
+                                 NULL, on_fm_lost, NULL, NULL);
+    /* started by D-Bus for a request: wait a little for it */
+    if (g_application_get_flags(app) & G_APPLICATION_IS_SERVICE)
+        g_application_set_inactivity_timeout(app, 10000);
 }
 
 int main(int argc, char **argv)
@@ -7643,6 +7732,7 @@ int main(int argc, char **argv)
     gtk_window_set_default_icon_name(APP_ID);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     g_signal_connect(app, "open", G_CALLBACK(on_open), NULL);
+    g_signal_connect(app, "startup", G_CALLBACK(on_startup), NULL);
     int status = g_application_run(G_APPLICATION(app), argc, argv);
     g_object_unref(app);
     return status;

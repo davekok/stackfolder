@@ -130,6 +130,18 @@ icon for Move to top / up / down / to bottom, Park, Back to start,
 Unmount (or Eject, for media) and Close tab. Hover a tab icon to see its name
 and current folder on the right of the title bar.
 
+## File manager service
+
+StackFolder provides `org.freedesktop.FileManager1`, the D-Bus service apps
+use for "Show in folder" (Firefox's downloads, for one): ShowFolders opens
+folders as tabs, ShowItems opens the folders holding the items with the
+items selected, ShowItemProperties does the same, the details pane showing
+their properties. `make install` puts a D-Bus service file in
+`~/.local/share/dbus-1/services/`, so D-Bus starts StackFolder for these
+rather than another file manager. While another file manager holds the
+service (a `Thunar --daemon`, say), StackFolder takes it over when that one
+quits.
+
 ## License
 
 StackFolder is free software: you can redistribute it and/or modify it under

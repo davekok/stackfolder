@@ -1,0 +1,6 @@
+[D-BUS Service]
+# "Show in folder" and the like: D-Bus starts StackFolder as the file
+# manager. Installed to ~/.local/share/dbus-1/services/, which comes before
+# the system's (where Thunar, Nautilus and others put theirs).
+Name=org.freedesktop.FileManager1
+Exec=@BINDIR@/stackfolder --gapplication-service

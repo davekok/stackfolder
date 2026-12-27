@@ -23,9 +23,13 @@ install: stackfolder
 	    install -Dm644 $(APP_ID)-small.svg \
 	        $(DESTDIR)$(PREFIX)/share/icons/hicolor/$${size}x$${size}/apps/$(APP_ID).svg; \
 	done
+	sed -e 's|@BINDIR@|$(PREFIX)/bin|' org.freedesktop.FileManager1.service.in > org.freedesktop.FileManager1.service
+	install -Dm644 org.freedesktop.FileManager1.service \
+	    $(DESTDIR)$(PREFIX)/share/dbus-1/services/org.freedesktop.FileManager1.service
 	-update-desktop-database -q $(DESTDIR)$(PREFIX)/share/applications 2>/dev/null
 
 uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/share/dbus-1/services/org.freedesktop.FileManager1.service
 	rm -f $(DESTDIR)$(PREFIX)/bin/stackfolder \
 	      $(DESTDIR)$(PREFIX)/share/applications/$(APP_ID).desktop \
 	      $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP_ID).svg
@@ -34,6 +38,6 @@ uninstall:
 	done
 
 clean:
-	rm -f stackfolder $(APP_ID).desktop
+	rm -f stackfolder $(APP_ID).desktop org.freedesktop.FileManager1.service
 
 .PHONY: install uninstall clean
