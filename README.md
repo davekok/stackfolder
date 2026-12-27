@@ -13,18 +13,39 @@ background, without column headers: right-click a column to sort by it,
 ascending or descending, and hover between two columns to find a grip that resizes them. Selecting a
 file shows its details on the right, with a preview below them that fills the
 rest of the pane: images, text and code (scrollable, with syntax highlighting),
-video and audio, and a
-hex dump of the start of binary files. When a file can be shown more than one
+video and audio, a
+hex dump of the start of binary files, and for a folder a plain list of
+what is in it, icon and name. When a file can be shown more than one
 way, tabs above the preview switch between them (an SVG shows Image and Text,
 a PNG Image and Hex); the most specific view comes first. Scroll over an
 image to zoom in around the pointer, drag to pan, double-click to fit it again.
+Among the details, **Application** names the app the file opens with; pick
+another from its drop-down and press **Open**, before the view tabs, to open
+the file with it. It goes back to the default app for every file you select.
+**Delete**, after the view tabs (or the Delete key), asks in place: the buttons
+make way for "Confirm delete, can't be undone." with a check (or Enter) to
+delete and a cross (or Escape, or a click elsewhere) to keep the files. The pen
+after the name (or F2) renames in place: type the new name, then the check or Enter to
+rename, the cross, Escape or a click elsewhere to cancel. The icon after the pen
+copies the location of what the details show. When you may change them, the
+pen after Permissions turns rw-r--r-- into a row of buttons, one per letter,
+that switch a permission on or off; each execute button goes round -, x,
+s, S (t, T for others), adding setuid, setgid or the sticky bit. The check
+applies the new mode, the cross keeps the old one. Group (and, for root,
+Owner) are drop-downs: pick another value, then the check or the cross.
+
+**New file/folder**, the duller row with a + below the list, turns the details
+into a form: type the name in the title, choose Folder or File, permissions
+and group, then the save icon or Enter to make it (the cross, Escape or a
+click elsewhere cancels). Ctrl+N (or Ctrl+Shift+N) opens the same form.
 Selecting nothing shows the folder itself; selecting several sums them up.
 Drag the line at the pane's left edge to resize it.
 
 Double-click a folder to open it: a **folder bar** appears to the left of the
-list with that folder highlighted among its siblings, centred and scrollable.
-Up to three bars are visible; opening a fourth slides the older ones out to
-the left. Click a folder in a bar to switch to it (the bars to its right
+list with that folder highlighted among its siblings and scrollable. The
+highlight lines up with the tab's icon in the strip, so the tab and its open
+folders read as one line across the window. Up to two bars are visible;
+opening a third slides the older ones out to the left. Click a folder in a bar to switch to it (the bars to its right
 close). **Back** (the ‹ button, Alt+←, Alt+↑, Backspace or the mouse's back
 button) closes the last bar, bringing hidden bars back into view; it stops at
 the tab's starting folder. Each tab keeps its own bars; double-click a tab to
@@ -41,9 +62,8 @@ and asks for a location here.
 ## Files
 
 Select with click, Ctrl+click, Shift+click or Ctrl+A. Right-click for Open,
-Open with…, Open in new tab, Cut, Copy, Paste, Rename…, Delete…, Copy
-location; right-click empty space for New folder…, Paste,
-Show hidden files. Either way the menu ends with Sort ascending / Sort
+Open in new tab (folders only), Cut, Copy, Paste; right-click empty space for
+Paste, Show hidden files. Either way the menu ends with Sort ascending / Sort
 descending for the column you clicked in. Copy, cut and paste work with other file
 managers too.
 
@@ -57,7 +77,7 @@ Copies and moves run in the background, with a progress strip at the bottom
 and a button to cancel. When a name is taken you choose Replace (Merge for
 folders), Keep both (adds "(copy)") or Skip, optionally for all. Copying into
 the same folder makes a "(copy)" right away. There is no trash: Delete removes
-files for good, after asking once.
+files for good, after confirming once.
 
 Bar, pane and column widths, sorting and whether hidden files are shown are
 kept in `~/.config/stackfolder/settings.ini`.
@@ -79,7 +99,6 @@ installed.
 |-----------------------------|-------------------------------------|
 | Ctrl+T                      | New (empty) tab                     |
 | Ctrl+W                      | Close tab                           |
-| Ctrl+N                      | New window                          |
 | Ctrl+PgUp / Ctrl+PgDn       | Previous / next tab                 |
 | Ctrl+Shift+PgUp / PgDn      | Move tab up / down                  |
 | Alt+1 … Alt+9               | Go to tab 1–9                       |
@@ -89,10 +108,9 @@ installed.
 | Ctrl+C / Ctrl+X / Ctrl+V    | Copy / cut / paste files            |
 | F2                          | Rename                              |
 | Delete                      | Delete (asks first; no trash)       |
-| Ctrl+Shift+N                | New folder                          |
+| Ctrl+N, Ctrl+Shift+N        | New file or folder                  |
 | Ctrl+A                      | Select all                          |
 | Ctrl+H                      | Show / hide hidden files            |
-| Ctrl+Shift+B                | Toggle sidebar                      |
 | F11                         | Toggle full screen                  |
 
 ## Tabs

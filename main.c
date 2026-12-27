@@ -16,13 +16,16 @@
 #include <math.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <grp.h>
+#include <pwd.h>
+#include <unistd.h>
 
 #define APP_ID "nl.davekok.StackFolder"
 #ifndef VERSION
 #define VERSION "0.1.0"   /* normally set by the Makefile */
 #endif
 #define FRAME_COLOR "#353535"  /* labwc theme's window.active.title.bg.color */
-#define MAX_BARS 3
+#define MAX_BARS 2
 #define BAR_WIDTH_DEFAULT 200
 #define BAR_WIDTH_MIN 110
 #define BAR_WIDTH_MAX 480
@@ -41,7 +44,7 @@
                    "standard::is-hidden,standard::is-symlink,time::modified"
 #define BAR_ATTRS  "standard::name,standard::display-name,standard::type," \
                    "standard::is-hidden,standard::is-symlink"
-#define DETAIL_ATTRS "standard::*,time::*,unix::mode,owner::user,owner::group," \
+#define DETAIL_ATTRS "standard::*,time::*,unix::mode,unix::uid,unix::gid,owner::user,owner::group," \
                      "thumbnail::*,access::*"
 
 typedef struct _SfWindow SfWindow;
@@ -85,10 +88,31 @@ typedef struct {
     int          list_width;
     GtkWidget   *list_status;
 
-    GtkWidget   *preview;     /* box holding the preview */
+    GtkWidget   *preview;     /* the view bar above the preview's body */
+    GtkWidget   *preview_body;
+    GtkWidget   *views_slot;  /* holds the Image/Text/Hex switcher, if any */
+    GtkWidget   *open_button; /* opens the file with the app chosen in the facts */
+    GtkWidget   *app_drop;    /* that choice, a fact; NULL when there is none */
+    GPtrArray   *open_apps;   /* GAppInfo*, in the order app_drop lists them */
+    GFile       *open_file;   /* the file they open */
+    GtkWidget   *delete_button; /* asks to delete the selection */
+    GtkWidget   *bar_stack;   /* the buttons above the preview, or confirming a delete */
+    GPtrArray   *delete_files; /* GFile*: what a confirmed delete deletes */
     GtkWidget   *detail_name;
+    GtkWidget   *name_stack;  /* the name and its pen, or editing it */
+    GtkWidget   *name_pen;
+    GtkWidget   *name_entry;
+    GFile       *rename_file; /* what the pen renames; NULL hides the pen */
+    gboolean     renaming;    /* a rename is under way: keep the editor */
     GtkWidget   *detail_grid;
     GCancellable *detail_cancel;
+    gboolean     pending_wait; /* pending_select is coming: keep waiting for it */
+    GPtrArray   *sel_files;   /* GFile*: the selection, to keep it when rows are replaced */
+    GtkWidget   *new_row;     /* "New file/folder" below the list */
+    gboolean     creating;    /* the details pane is a form for a new item */
+    gboolean     create_busy;
+    gboolean     create_dir;  /* the form makes a folder, else an empty file */
+    gpointer     create_attrs[3]; /* of the form: PermEdit*, then AttrEdit* owner, group */
 } SfTab;
 
 /* A folder bar: the folders in dir, with sel highlighted. */
@@ -105,6 +129,11 @@ typedef struct {
     guint        tick;
     int          tries;
     gboolean     force_center;
+    gboolean     into_view;   /* align if the highlight is out of view */
+    gboolean     realign;     /* align if the tab's icon has moved */
+    int          pad_top;     /* room above and below the rows, so the */
+    int          pad_bottom;  /* highlight can line up with the tab */
+    double       target;      /* where it was last lined up, in the scroller */
 } SfBar;
 
 struct _SfWindow {
@@ -165,8 +194,14 @@ static SfTab *tab_new(SfWindow *st, TabKind kind, GFile *root, const char *name,
                       GMount *mount, gboolean at_end);
 static gboolean tab_can_up(SfTab *tab);
 static void bar_add_dnd(SfBar *bar);
+
+typedef enum {
+    GLYPH_MINIMIZE, GLYPH_MAXIMIZE, GLYPH_CLOSE, GLYPH_UP, GLYPH_PLUS, GLYPH_PEN, GLYPH_CHECK, GLYPH_COPY, GLYPH_SAVE
+} Glyph;
+static GtkWidget *glyph_new(Glyph glyph);
 static void actions_update(SfWindow *st);
 static void list_try_select(SfTab *tab);
+static void list_select_soon(SfTab *tab, GFile *file);
 static void tab_apply_sort(SfTab *tab);
 static void tab_reinsert(SfTab *tab, GtkListBox *box, int pos);
 
@@ -424,6 +459,10 @@ static void bias_allocate(GtkWidget *w, int width, int height, int baseline)
     int h = MAX(cmin, MIN(cnat, height));
     int y = CLAMP((int)(height * BIAS_FRACTION - h / 2.0), 0, MAX(0, height - h));
     gtk_widget_size_allocate(c, &(GtkAllocation){ 0, y, width, h }, -1);
+    /* someone may want to know when this moves things (see sf-moved) */
+    void (*moved)(gpointer) = g_object_get_data(G_OBJECT(w), "sf-moved");
+    if (moved)
+        moved(g_object_get_data(G_OBJECT(w), "sf-moved-data"));
 }
 
 static GtkWidget *bias_box_new(GtkWidget *child)
@@ -537,6 +576,11 @@ static void tab_clear(gpointer data)
     g_free(tab->name);
     g_ptr_array_unref(tab->trail);
     g_ptr_array_unref(tab->bars);
+    g_clear_pointer(&tab->open_apps, g_ptr_array_unref);
+    g_clear_object(&tab->open_file);
+    g_clear_object(&tab->rename_file);
+    g_clear_pointer(&tab->delete_files, g_ptr_array_unref);
+    g_clear_pointer(&tab->sel_files, g_ptr_array_unref);
     if (tab->detail_cancel) {
         g_cancellable_cancel(tab->detail_cancel);
         g_object_unref(tab->detail_cancel);
@@ -690,10 +734,10 @@ static void on_hint_leave(GtkEventControllerMotion *c, SfWindow *st)
     hint_hide(st, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c)));
 }
 
-/* text must be a string that lives as long as the widget (a literal) */
+/* the widget keeps its own copy of text */
 static void hint_attach(SfWindow *st, GtkWidget *widget, const char *text)
 {
-    g_object_set_data(G_OBJECT(widget), "sf-hint", (gpointer)text);
+    g_object_set_data_full(G_OBJECT(widget), "sf-hint", g_strdup(text), g_free);
     GtkEventController *motion = gtk_event_controller_motion_new();
     g_signal_connect(motion, "enter", G_CALLBACK(on_hint_enter), st);
     g_signal_connect(motion, "leave", G_CALLBACK(on_hint_leave), st);
@@ -758,8 +802,10 @@ static void update_title(SfWindow *st)
 
 /*
  * Each bar lists the folders in one directory, the opened one highlighted.
- * It is centred on that folder when the bar appears (and when Back brings a
- * highlight out of view); after that it scrolls freely.
+ * The highlight lines up with the tab's icon in the sidebar, so the tab and
+ * the open folders form one line across the window: when the bar appears,
+ * when Back brings a highlight out of view, and when the tab's icon moves.
+ * In between the bar scrolls freely.
  */
 
 static gboolean bar_filter_func(gpointer item, gpointer data)
@@ -788,8 +834,55 @@ static int bar_find(SfBar *bar)
     return -1;
 }
 
-/* Centre the highlighted row once the bar has its size; with force FALSE
- * only when it is out of view. */
+/* The rows with pad_top above them and pad_bottom below. */
+static void bar_pad_measure(GtkWidget *w, GtkOrientation o, int for_size,
+                            int *min, int *nat, int *min_base, int *nat_base)
+{
+    SfBar *bar = g_object_get_data(G_OBJECT(w), "sf-bar");
+    GtkWidget *c = gtk_widget_get_first_child(w);
+    *min = *nat = 0;
+    *min_base = *nat_base = -1;
+    if (c && gtk_widget_should_layout(c))
+        gtk_widget_measure(c, o, for_size, min, nat, NULL, NULL);
+    if (o == GTK_ORIENTATION_VERTICAL) {
+        *min += bar->pad_top + bar->pad_bottom;
+        *nat += bar->pad_top + bar->pad_bottom;
+    }
+}
+
+static void bar_pad_allocate(GtkWidget *w, int width, int height, int baseline)
+{
+    (void)baseline;
+    SfBar *bar = g_object_get_data(G_OBJECT(w), "sf-bar");
+    GtkWidget *c = gtk_widget_get_first_child(w);
+    if (!c || !gtk_widget_should_layout(c))
+        return;
+    int cmin, cnat;
+    gtk_widget_measure(c, GTK_ORIENTATION_VERTICAL, width, &cmin, &cnat, NULL, NULL);
+    int h = MAX(cmin, MIN(cnat, height - bar->pad_top));
+    gtk_widget_size_allocate(c, &(GtkAllocation){ 0, bar->pad_top, width, h }, -1);
+}
+
+/* Where in the scroller the tab's icon has its middle; without a visible
+ * icon, 40% of the way down. */
+static double bar_target(SfBar *bar, double page, double row_height)
+{
+    GtkWidget *row = bar->tab->row;
+    graphene_rect_t r;
+    double y = page * BIAS_FRACTION;
+    if (row && gtk_widget_get_mapped(row) &&
+        gtk_widget_compute_bounds(row, bar->scroller, &r))
+        y = r.origin.y + r.size.height / 2;
+    double half = MIN(row_height, page) / 2;
+    return CLAMP(y, half, page - half);
+}
+
+/*
+ * Scroll the highlighted row level with the tab's icon once the bar has its
+ * size, padding the rows where the list is too short to scroll that far.
+ * Unless forced only when asked to and the row is out of view (into_view),
+ * or the icon has moved since (realign).
+ */
 static gboolean bar_center_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
 {
     (void)widget; (void)clock;
@@ -797,19 +890,45 @@ static gboolean bar_center_tick(GtkWidget *widget, GdkFrameClock *clock, gpointe
     GtkListBoxRow *row = gtk_list_box_get_selected_row(bar->list);
     GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(bar->scroller));
     double page = gtk_adjustment_get_page_size(adj);
+    int rows = gtk_widget_get_height(GTK_WIDGET(bar->list));
     graphene_rect_t b;
-    if (!row || page <= 1 ||
+    if (!row || page <= 1 || rows <= 0 ||
         !gtk_widget_compute_bounds(GTK_WIDGET(row), GTK_WIDGET(bar->list), &b) ||
-        b.size.height <= 0 || gtk_adjustment_get_upper(adj) < b.origin.y + b.size.height) {
-        if (++bar->tries < 30)
-            return G_SOURCE_CONTINUE;  /* not laid out yet */
-        bar->tick = 0;
-        return G_SOURCE_REMOVE;
-    }
+        b.size.height <= 0)
+        goto retry;  /* not laid out yet */
+
     double value = gtk_adjustment_get_value(adj);
-    gboolean visible = b.origin.y >= value && b.origin.y + b.size.height <= value + page;
-    if (bar->force_center || !visible)
-        gtk_adjustment_set_value(adj, b.origin.y + b.size.height / 2 - page / 2);
+    double target = bar_target(bar, page, b.size.height);
+    double top = bar->pad_top + b.origin.y;
+    if (!bar->force_center) {
+        gboolean visible = top >= value && top + b.size.height <= value + page;
+        gboolean moved = fabs(target - bar->target) >= 0.5;
+        if (!(bar->into_view && !visible) && !(bar->realign && moved))
+            goto done;
+    }
+
+    double mid = b.origin.y + b.size.height / 2;
+    int pad_top = MAX(0, (int)lround(target - mid));
+    double want = pad_top + mid - target;
+    int pad_bottom = MAX(0, (int)ceil(want + page - pad_top - rows));
+    if (pad_top != bar->pad_top || pad_bottom != bar->pad_bottom) {
+        bar->pad_top = pad_top;
+        bar->pad_bottom = pad_bottom;
+        gtk_widget_queue_resize(gtk_widget_get_parent(GTK_WIDGET(bar->list)));
+        goto retry;  /* scroll once the padding is in */
+    }
+    if (gtk_adjustment_get_upper(adj) < want + page - 0.5)
+        goto retry;
+    gtk_adjustment_set_value(adj, want);
+    bar->target = target;
+done:
+    bar->force_center = bar->into_view = bar->realign = FALSE;
+    bar->tick = 0;
+    return G_SOURCE_REMOVE;
+retry:
+    if (++bar->tries < 30)
+        return G_SOURCE_CONTINUE;
+    bar->force_center = bar->into_view = bar->realign = FALSE;
     bar->tick = 0;
     return G_SOURCE_REMOVE;
 }
@@ -817,9 +936,25 @@ static gboolean bar_center_tick(GtkWidget *widget, GdkFrameClock *clock, gpointe
 static void bar_center(SfBar *bar, gboolean force)
 {
     bar->force_center = bar->force_center || force;
+    bar->into_view = TRUE;
     bar->tries = 0;
     if (!bar->tick)
         bar->tick = gtk_widget_add_tick_callback(bar->scroller, bar_center_tick, bar, NULL);
+}
+
+/* Line the bar up again if the tab's icon has moved. */
+static void bar_realign(SfBar *bar)
+{
+    bar->realign = TRUE;
+    bar->tries = 0;
+    if (!bar->tick)
+        bar->tick = gtk_widget_add_tick_callback(bar->scroller, bar_center_tick, bar, NULL);
+}
+
+static void on_bar_page_size(GtkAdjustment *adj, GParamSpec *pspec, SfBar *bar)
+{
+    (void)adj; (void)pspec;
+    bar_realign(bar);
 }
 
 static void bar_highlight(SfBar *bar, gboolean center, gboolean force)
@@ -981,8 +1116,14 @@ static SfBar *bar_new(SfTab *tab, GFile *dir, GFile *sel)
     bar->scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(bar->scroller),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(bar->scroller),
-                                  bias_box_new(GTK_WIDGET(bar->list)));
+    GtkWidget *padded = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_layout_manager(padded,
+        gtk_custom_layout_new(NULL, bar_pad_measure, bar_pad_allocate));
+    g_object_set_data(G_OBJECT(padded), "sf-bar", bar);
+    gtk_box_append(GTK_BOX(padded), GTK_WIDGET(bar->list));
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(bar->scroller), padded);
+    g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(bar->scroller)),
+                     "notify::page-size", G_CALLBACK(on_bar_page_size), bar);
     gtk_widget_set_size_request(bar->scroller, bar_width, -1);
     gtk_widget_set_vexpand(bar->scroller, TRUE);
 
@@ -1013,6 +1154,22 @@ static SfBar *bar_new(SfTab *tab, GFile *dir, GFile *sel)
 static SfBar *bar_from_widget(GtkWidget *w)
 {
     return g_object_get_data(G_OBJECT(w), "sf-bar");
+}
+
+/* The tab's icon may have moved: keep its bars in line with it. */
+static void tab_realign_bars(SfTab *tab)
+{
+    if (!tab_live(tab))
+        return;
+    for (guint j = 0; j < tab->bars->len; j++)
+        bar_realign(bar_from_widget(g_ptr_array_index(tab->bars, j)));
+}
+
+static void on_tabs_moved(gpointer data)
+{
+    SfWindow *st = data;
+    if (st->current)
+        tab_realign_bars(st->current);
 }
 
 /*
@@ -1060,7 +1217,7 @@ static void bars_sync(SfTab *tab)
             gtk_box_reorder_child_after(GTK_BOX(tab->bars_box), w, prev);
         else
             gtk_box_insert_child_after(GTK_BOX(tab->bars_box), w, prev);
-        /* the middle one a shade darker, to tell the bars apart */
+        /* the second one a shade darker, to tell the bars apart */
         if (j == 1)
             gtk_widget_add_css_class(w, "sf-bar-mid");
         else
@@ -1188,10 +1345,9 @@ static void tab_go(SfTab *tab, GFile *target, gboolean is_dir)
 
 static void on_launched(GObject *source, GAsyncResult *res, gpointer data);
 
-static void launch_file(SfWindow *st, GFile *file, gboolean ask)
+static void launch_file(SfWindow *st, GFile *file)
 {
     GtkFileLauncher *launcher = gtk_file_launcher_new(file);
-    gtk_file_launcher_set_always_ask(launcher, ask);
     gtk_file_launcher_launch(launcher, st->window, NULL, on_launched, NULL);
     g_object_unref(launcher);
 }
@@ -1826,8 +1982,7 @@ static gboolean job_done_idle(gpointer data)
         /* show what was pasted or dropped, if it landed in the folder on screen */
         SfTab *tab = current_tab(st);
         if (j->first_result && tab && tab->root && files_equal(tab_dir(tab), j->dest)) {
-            g_set_object(&tab->pending_select, j->first_result);
-            list_try_select(tab);
+            list_select_soon(tab, j->first_result);
         }
     }
     g_application_release(j->app);
@@ -1971,200 +2126,6 @@ static gboolean job_prompt_idle(gpointer data)
     g_clear_object(&src);
     g_clear_object(&dst);
     return G_SOURCE_REMOVE;
-}
-
-/* --- delete, after asking --- */
-
-typedef struct {
-    SfWindow  *st;
-    GPtrArray *files;
-} DeleteAsk;
-
-static void on_delete_answer(GObject *source, GAsyncResult *res, gpointer data)
-{
-    DeleteAsk *d = data;
-    int button = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), res, NULL);
-    if (button == 1 && g_object_get_data(G_OBJECT(d->st->window), "sf-window") == d->st)
-        job_start(d->st, OP_DELETE, g_ptr_array_ref(d->files), NULL);
-    g_object_unref(d->st->window);
-    g_ptr_array_unref(d->files);
-    g_free(d);
-}
-
-static void ask_delete(SfWindow *st, GPtrArray *files)
-{
-    char *name = files->len == 1 ? file_display_name(g_ptr_array_index(files, 0)) : NULL;
-    GtkAlertDialog *dlg = name
-        ? gtk_alert_dialog_new("Delete “%s”?", name)
-        : gtk_alert_dialog_new("Delete %u items?", files->len);
-    gtk_alert_dialog_set_detail(dlg, "This can't be undone.");
-    const char *buttons[] = { "_Cancel", "_Delete", NULL };
-    gtk_alert_dialog_set_buttons(dlg, buttons);
-    gtk_alert_dialog_set_cancel_button(dlg, 0);
-    gtk_alert_dialog_set_default_button(dlg, 0);
-    DeleteAsk *d = g_new0(DeleteAsk, 1);
-    d->st = st;
-    d->files = files;
-    g_object_ref(st->window);
-    gtk_alert_dialog_choose(dlg, st->window, NULL, on_delete_answer, d);
-    g_object_unref(dlg);
-    g_free(name);
-}
-
-/* ------------------------------------------------------------------ */
-/* Rename and new folder                                              */
-
-typedef struct {
-    SfTab     *tab;
-    GFile     *file;      /* the file to rename, or the folder to create in */
-    gboolean   rename;
-    char      *original;
-    gboolean   busy;
-    GtkWidget *win, *entry, *error, *ok;
-} NameDlg;
-
-static void name_dlg_free(gpointer data)
-{
-    NameDlg *d = data;
-    tab_unref(d->tab);
-    g_object_unref(d->file);
-    g_free(d->original);
-    g_free(d);
-}
-
-static gboolean on_name_close(GtkWindow *w, NameDlg *d)
-{
-    (void)w;
-    return d->busy;  /* wait for the rename or mkdir to finish */
-}
-
-static void name_dlg_error(NameDlg *d, const char *msg)
-{
-    d->busy = FALSE;
-    gtk_widget_set_sensitive(d->ok, TRUE);
-    gtk_label_set_text(GTK_LABEL(d->error), msg);
-    gtk_widget_set_visible(d->error, TRUE);
-    gtk_widget_grab_focus(d->entry);
-}
-
-static void name_dlg_done(NameDlg *d, GFile *result)
-{
-    d->busy = FALSE;
-    if (tab_live(d->tab)) {
-        g_set_object(&d->tab->pending_select, result);
-        list_try_select(d->tab);
-    }
-    gtk_window_destroy(GTK_WINDOW(d->win));
-}
-
-static void on_renamed(GObject *source, GAsyncResult *res, gpointer data)
-{
-    NameDlg *d = data;
-    GError *e = NULL;
-    GFile *f = g_file_set_display_name_finish(G_FILE(source), res, &e);
-    if (f) {
-        name_dlg_done(d, f);
-        g_object_unref(f);
-    } else {
-        name_dlg_error(d, e->message);
-        g_error_free(e);
-    }
-}
-
-static void on_made_dir(GObject *source, GAsyncResult *res, gpointer data)
-{
-    NameDlg *d = data;
-    GError *e = NULL;
-    if (g_file_make_directory_finish(G_FILE(source), res, &e)) {
-        name_dlg_done(d, G_FILE(source));
-    } else {
-        name_dlg_error(d, e->message);
-        g_error_free(e);
-    }
-}
-
-static void on_name_ok(GtkWidget *w, NameDlg *d)
-{
-    (void)w;
-    if (d->busy)
-        return;
-    char *name = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(d->entry))));
-    if (!*name) {
-        name_dlg_error(d, "Enter a name.");
-    } else if (strchr(name, '/')) {
-        name_dlg_error(d, "Names can't contain “/”.");
-    } else if (g_str_equal(name, ".") || g_str_equal(name, "..")) {
-        name_dlg_error(d, "“.” and “..” are reserved names.");
-    } else if (d->rename && g_str_equal(name, d->original)) {
-        gtk_window_destroy(GTK_WINDOW(d->win));
-    } else {
-        d->busy = TRUE;
-        gtk_widget_set_sensitive(d->ok, FALSE);
-        if (d->rename) {
-            g_file_set_display_name_async(d->file, name, G_PRIORITY_DEFAULT, NULL, on_renamed, d);
-        } else {
-            GError *e = NULL;
-            GFile *child = g_file_get_child_for_display_name(d->file, name, &e);
-            if (child) {
-                g_file_make_directory_async(child, G_PRIORITY_DEFAULT, NULL, on_made_dir, d);
-                g_object_unref(child);
-            } else {
-                name_dlg_error(d, e->message);
-                g_error_free(e);
-            }
-        }
-    }
-    g_free(name);
-}
-
-static void on_name_cancel(GtkButton *b, NameDlg *d)
-{
-    (void)b;
-    if (!d->busy)
-        gtk_window_destroy(GTK_WINDOW(d->win));
-}
-
-/* rename: file is renamed, current is its name; else a folder is made in file */
-static void name_dialog(SfTab *tab, gboolean rename, GFile *file, const char *current,
-                        gboolean is_dir)
-{
-    SfWindow *st = tab->win;
-    NameDlg *d = g_new0(NameDlg, 1);
-    d->tab = tab_ref(tab);
-    d->file = g_object_ref(file);
-    d->rename = rename;
-    d->original = g_strdup(current);
-
-    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    d->entry = gtk_entry_new();
-    gtk_editable_set_text(GTK_EDITABLE(d->entry), current);
-    gtk_entry_set_activates_default(GTK_ENTRY(d->entry), FALSE);
-    g_signal_connect(d->entry, "activate", G_CALLBACK(on_name_ok), d);
-    d->error = gtk_label_new(NULL);
-    gtk_label_set_xalign(GTK_LABEL(d->error), 0.0f);
-    gtk_label_set_wrap(GTK_LABEL(d->error), TRUE);
-    gtk_widget_add_css_class(d->error, "sf-dlg-error");
-    gtk_widget_set_visible(d->error, FALSE);
-    gtk_box_append(GTK_BOX(body), d->entry);
-    gtk_box_append(GTK_BOX(body), d->error);
-
-    char *heading = rename ? g_strdup_printf("Rename “%s”", current) : g_strdup("New folder");
-    GtkWidget *buttons;
-    d->win = dialog_new(st, rename ? "Rename" : "New folder", heading, body, &buttons);
-    g_free(heading);
-    GtkWidget *cancel = dialog_button(buttons, "_Cancel", NULL);
-    g_signal_connect(cancel, "clicked", G_CALLBACK(on_name_cancel), d);
-    d->ok = dialog_button(buttons, rename ? "_Rename" : "C_reate", "suggested-action");
-    g_signal_connect(d->ok, "clicked", G_CALLBACK(on_name_ok), d);
-    g_signal_connect(d->win, "close-request", G_CALLBACK(on_name_close), d);
-    g_object_set_data_full(G_OBJECT(d->win), "sf-name-dlg", d, name_dlg_free);
-    gtk_window_present(GTK_WINDOW(d->win));
-
-    /* select the name without its extension, ready to type over */
-    gtk_widget_grab_focus(d->entry);
-    const char *dot = (!rename || is_dir) ? NULL : strrchr(current, '.');
-    int end = dot && dot != current ? (int)g_utf8_pointer_to_offset(current, dot) : -1;
-    gtk_editable_select_region(GTK_EDITABLE(d->entry), 0, end);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2715,6 +2676,24 @@ static void menu_add_sort(GMenu *menu, int col)
     g_object_unref(s);
 }
 
+/* The applications that handle a content type, the default first. */
+static GList *apps_for_type(const char *ct)
+{
+    GList *apps = g_app_info_get_all_for_type(ct);
+    GAppInfo *def = g_app_info_get_default_for_type(ct, FALSE);
+    if (def) {
+        for (GList *l = apps; l; l = l->next) {
+            if (g_app_info_equal(l->data, def)) {
+                g_object_unref(l->data);
+                apps = g_list_delete_link(apps, l);
+                break;
+            }
+        }
+        apps = g_list_prepend(apps, def);
+    }
+    return apps;
+}
+
 /* Right-click: select what was clicked (unless it already is), then the menu. */
 static void on_list_menu(GtkGestureClick *g, int n, double x, double y, SfTab *tab)
 {
@@ -2736,28 +2715,22 @@ static void on_list_menu(GtkGestureClick *g, int n, double x, double y, SfTab *t
     if (selected_count(tab) > 0) {
         s = g_menu_new();
         menu_add(s, "_Open", "sf.open", "Return");
-        menu_add(s, "Open _with…", "sf.open-with", NULL);
-        menu_add(s, "Open in new _tab", "sf.open-tab", NULL);
+        GMenuItem *tab_item = g_menu_item_new("Open in new _tab", "sf.open-tab");
+        /* only folders open as tabs: gone rather than greyed for files */
+        g_menu_item_set_attribute(tab_item, "hidden-when", "s", "action-disabled");
+        g_menu_append_item(s, tab_item);
+        g_object_unref(tab_item);
         menu_add_section(menu, s);
         s = g_menu_new();
         menu_add(s, "Cu_t", "sf.cut", "<Control>x");
         menu_add(s, "_Copy", "sf.copy", "<Control>c");
         menu_add(s, "_Paste", "sf.paste", "<Control>v");
         menu_add_section(menu, s);
-        s = g_menu_new();
-        menu_add(s, "_Rename…", "sf.rename", "F2");
-        menu_add(s, "_Delete…", "sf.delete", "Delete");
-        menu_add_section(menu, s);
-        s = g_menu_new();
-        menu_add(s, "Copy _location", "sf.copy-path", NULL);
-        menu_add_section(menu, s);
     } else {
         s = g_menu_new();
-        menu_add(s, "_New folder…", "sf.new-folder", "<Control><Shift>n");
         menu_add(s, "_Paste", "sf.paste", "<Control>v");
         menu_add_section(menu, s);
         s = g_menu_new();
-        menu_add(s, "Copy _location", "sf.copy-path", NULL);
         menu_add(s, "Show _hidden files", "sf.hidden", "<Control>h");
         menu_add_section(menu, s);
     }
@@ -3014,6 +2987,15 @@ static GtkWidget *colgrip_new(SfTab *tab, int col)
 }
 
 /* Select the file we were asked to, once the list has it. */
+/* Select file once the list shows it: it was just made, or renamed, and
+ * the folder's monitor tells the list a moment later. */
+static void list_select_soon(SfTab *tab, GFile *file)
+{
+    g_set_object(&tab->pending_select, file);
+    tab->pending_wait = TRUE;
+    list_try_select(tab);
+}
+
 static void list_try_select(SfTab *tab)
 {
     if (!tab->pending_select)
@@ -3027,10 +3009,11 @@ static void list_try_select(SfTab *tab)
             gtk_column_view_scroll_to(tab->view, i, NULL,
                                       GTK_LIST_SCROLL_SELECT | GTK_LIST_SCROLL_FOCUS, NULL);
             g_clear_object(&tab->pending_select);
+            tab->pending_wait = FALSE;
             return;
         }
     }
-    if (!gtk_directory_list_is_loading(tab->dirlist))
+    if (!tab->pending_wait && !gtk_directory_list_is_loading(tab->dirlist))
         g_clear_object(&tab->pending_select);  /* it is not there */
 }
 
@@ -3039,11 +3022,8 @@ static void list_update_status(SfTab *tab)
     const GError *err = gtk_directory_list_get_error(tab->dirlist);
     const char *text = NULL;
     char *msg = NULL;
-    if (err)
+    if (err)  /* an empty folder needs no words: the list shows it */
         text = msg = g_strdup_printf("Can't open this folder: %s", err->message);
-    else if (!gtk_directory_list_is_loading(tab->dirlist) &&
-             g_list_model_get_n_items(tab->sorted) == 0)
-        text = "This folder is empty";
     gtk_label_set_text(GTK_LABEL(tab->list_status), text ? text : "");
     gtk_widget_set_visible(tab->list_status, text != NULL);
     g_free(msg);
@@ -3061,9 +3041,28 @@ static void on_list_loading(GtkDirectoryList *dl, GParamSpec *pspec, SfTab *tab)
 static void on_list_items_changed(GListModel *model, guint pos, guint removed,
                                   guint added, SfTab *tab)
 {
-    (void)model; (void)pos; (void)removed; (void)added;
+    (void)removed;
     if (!tab_live(tab))
         return;
+    /* a selected file that changed comes back as a new row, unselected:
+     * select it again (which also shows its new details) */
+    if (added && tab->sel_files && tab->sel_files->len) {
+        GtkSelectionModel *sel = GTK_SELECTION_MODEL(tab->selection);
+        guint n = g_list_model_get_n_items(model);
+        for (guint i = pos; i < pos + added && i < n; i++) {
+            if (gtk_selection_model_is_selected(sel, i))
+                continue;
+            GFileInfo *info = g_list_model_get_item(model, i);
+            GFile *f = info_file(info);
+            for (guint j = 0; f && j < tab->sel_files->len; j++) {
+                if (files_equal(f, g_ptr_array_index(tab->sel_files, j))) {
+                    gtk_selection_model_select_item(sel, i, FALSE);
+                    break;
+                }
+            }
+            g_object_unref(info);
+        }
+    }
     list_try_select(tab);
     list_update_status(tab);
 }
@@ -3073,6 +3072,8 @@ static void on_selection_changed(GtkSelectionModel *model, guint pos, guint n, S
     (void)model; (void)pos; (void)n;
     if (!tab_live(tab))
         return;
+    g_clear_pointer(&tab->sel_files, g_ptr_array_unref);
+    tab->sel_files = selected_files(tab);
     details_update(tab);
     if (current_tab(tab->win) == tab)
         actions_update(tab->win);
@@ -3102,7 +3103,7 @@ static void on_list_activate(GtkColumnView *view, guint pos, SfTab *tab)
     if (info_is_dir(info))
         tab_open_folder(tab, file);
     else if (file)
-        launch_file(tab->win, file, FALSE);
+        launch_file(tab->win, file);
     g_object_unref(info);
 }
 
@@ -3116,6 +3117,8 @@ static gboolean on_list_key(GtkEventControllerKey *c, guint keyval, guint keycod
     }
     return FALSE;
 }
+
+static void on_new_row_pressed(GtkGestureClick *g, int n, double x, double y, SfTab *tab);
 
 static GtkWidget *file_list_new(SfTab *tab)
 {
@@ -3171,7 +3174,28 @@ static GtkWidget *file_list_new(SfTab *tab)
     GtkWidget *rows = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(rows), GTK_WIDGET(tab->view));
     gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(rows), TRUE);
-    GtkWidget *scroller = tab->list_area = bias_box_new(rows);
+    gtk_widget_set_vexpand(rows, TRUE);
+
+    /* below the rows, always in view: a row that makes a new file or folder */
+    GtkWidget *plus = glyph_new(GLYPH_PLUS);
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(plus), 16);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(plus), 16);
+    GtkWidget *new_label = gtk_label_new("New file/folder");
+    gtk_label_set_xalign(GTK_LABEL(new_label), 0.0f);
+    tab->new_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(tab->new_row, "sf-new-row");
+    gtk_widget_set_margin_start(tab->new_row, LIST_INSET);
+    gtk_widget_set_margin_end(tab->new_row, LIST_INSET);
+    gtk_widget_set_cursor_from_name(tab->new_row, "pointer");
+    gtk_box_append(GTK_BOX(tab->new_row), plus);
+    gtk_box_append(GTK_BOX(tab->new_row), new_label);
+    GtkGesture *new_click = gtk_gesture_click_new();
+    g_signal_connect(new_click, "pressed", G_CALLBACK(on_new_row_pressed), tab);
+    gtk_widget_add_controller(tab->new_row, GTK_EVENT_CONTROLLER(new_click));
+    GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_append(GTK_BOX(column), rows);
+    gtk_box_append(GTK_BOX(column), tab->new_row);
+    GtkWidget *scroller = tab->list_area = bias_box_new(column);
     gtk_widget_set_hexpand(scroller, TRUE);
     gtk_widget_set_vexpand(scroller, TRUE);
     gtk_widget_add_css_class(scroller, "sf-list-area");
@@ -3230,6 +3254,7 @@ typedef struct {
     char    *thumbnail;
     goffset  size;
     gboolean is_dir;
+    gboolean hidden;     /* list a folder's hidden files too */
     int      hex_cols;   /* bytes per line of a hex dump, to fit the pane */
 } PreviewJob;
 
@@ -3239,6 +3264,7 @@ typedef struct {
     char       *text;
     char       *hex;
     int         count;   /* items in a folder, -1 if not counted */
+    GPtrArray  *entries; /* GFileInfo*: the first of them, in name order */
     int         img_w, img_h;  /* an image's size in pixels, 0 if not an image */
 } PreviewResult;
 
@@ -3256,6 +3282,8 @@ static void preview_result_free(gpointer data)
     g_clear_object(&r->texture);
     g_free(r->text);
     g_free(r->hex);
+    if (r->entries)
+        g_ptr_array_unref(r->entries);
     g_free(r);
 }
 
@@ -3293,6 +3321,53 @@ static char *hex_dump(const guchar *p, gsize n, int cols, goffset total)
     return g_string_free(s, FALSE);
 }
 
+#define FOLDER_PREVIEW_MAX 500
+#define FOLDER_PREVIEW_SORT 10000
+
+static int entry_compare(gconstpointer a, gconstpointer b, gpointer data)
+{
+    return name_compare(*(GFileInfo *const *)a, *(GFileInfo *const *)b, data);
+}
+
+/* A folder's contents in the preview: icon and name, nothing more. */
+static GtkWidget *folder_preview_new(GPtrArray *entries, int count)
+{
+    GtkWidget *list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_add_css_class(list, "sf-folder-preview");
+    for (guint i = 0; i < entries->len; i++) {
+        GFileInfo *info = g_ptr_array_index(entries, i);
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_widget_add_css_class(row, "sf-folder-entry");
+        GtkWidget *icon = gtk_image_new();
+        gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
+        set_file_icon(icon, info, 16);
+        GtkWidget *name = gtk_label_new(g_file_info_get_display_name(info));
+        gtk_label_set_xalign(GTK_LABEL(name), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_set_hexpand(name, TRUE);
+        gtk_box_append(GTK_BOX(row), icon);
+        gtk_box_append(GTK_BOX(row), name);
+        gtk_box_append(GTK_BOX(list), row);
+    }
+    if (count > (int)entries->len) {
+        char *s = g_strdup_printf("… and %d more", count - (int)entries->len);
+        GtkWidget *more = gtk_label_new(s);
+        g_free(s);
+        gtk_label_set_xalign(GTK_LABEL(more), 0.0f);
+        gtk_widget_add_css_class(more, "sf-folder-more");
+        gtk_box_append(GTK_BOX(list), more);
+    }
+    GtkWidget *scroller = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), list);
+    gtk_widget_set_vexpand(scroller, TRUE);
+    gtk_widget_set_hexpand(scroller, TRUE);
+    gtk_widget_set_overflow(scroller, GTK_OVERFLOW_HIDDEN);
+    gtk_widget_add_css_class(scroller, "sf-preview-frame");
+    return scroller;
+}
+
 /* Runs in a worker thread: whatever is slow about the preview. */
 static void preview_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
 {
@@ -3302,16 +3377,28 @@ static void preview_thread(GTask *task, gpointer source, gpointer data, GCancell
     r->count = -1;
 
     if (job->is_dir) {
+        /* what the list would show: the first FOLDER_PREVIEW_MAX by name of up
+         * to FOLDER_PREVIEW_SORT, any beyond those only counted */
         GFileEnumerator *e = g_file_enumerate_children(
-            file, G_FILE_ATTRIBUTE_STANDARD_NAME, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
-            cancel, NULL);
+            file, LIST_ATTRS, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancel, NULL);
         if (e) {
             int n = 0;
             GFileInfo *info;
+            r->entries = g_ptr_array_new_with_free_func(g_object_unref);
             while (n < 1000000 && (info = g_file_enumerator_next_file(e, cancel, NULL))) {
+                if (!job->hidden && info_hidden(info)) {
+                    g_object_unref(info);
+                    continue;
+                }
                 n++;
-                g_object_unref(info);
+                if (r->entries->len < FOLDER_PREVIEW_SORT)
+                    g_ptr_array_add(r->entries, info);
+                else
+                    g_object_unref(info);
             }
+            g_ptr_array_sort_with_data(r->entries, entry_compare, NULL);
+            if (r->entries->len > FOLDER_PREVIEW_MAX)
+                g_ptr_array_set_size(r->entries, FOLDER_PREVIEW_MAX);
             r->count = n;
             g_object_unref(e);
         }
@@ -3381,17 +3468,39 @@ static GtkWidget *preview_frame_new(GtkWidget *child)
     return frame;
 }
 
+/* The bar above the preview shows when it has a switcher or an Open button. */
+static void preview_bar_update(SfTab *tab)
+{
+    gboolean views = gtk_widget_get_first_child(tab->views_slot) != NULL;
+    gboolean del = selected_count(tab) > 0;
+    gtk_widget_set_visible(tab->views_slot, views);
+    gtk_widget_set_visible(tab->open_button, tab->app_drop != NULL);
+    gtk_widget_set_visible(tab->delete_button, del);
+    gtk_widget_set_visible(tab->bar_stack, views || tab->app_drop != NULL || del);
+}
+
+static void preview_set_views(SfTab *tab, GtkWidget *switcher)
+{
+    GtkWidget *old;
+    while ((old = gtk_widget_get_first_child(tab->views_slot)))
+        gtk_box_remove(GTK_BOX(tab->views_slot), old);
+    if (switcher)
+        gtk_box_append(GTK_BOX(tab->views_slot), switcher);
+    preview_bar_update(tab);
+}
+
 static void preview_set(SfTab *tab, GtkWidget *child)
 {
     GtkWidget *old;
-    while ((old = gtk_widget_get_first_child(tab->preview)))
-        gtk_box_remove(GTK_BOX(tab->preview), old);
+    while ((old = gtk_widget_get_first_child(tab->preview_body)))
+        gtk_box_remove(GTK_BOX(tab->preview_body), old);
     if (child)
-        gtk_box_append(GTK_BOX(tab->preview), child);
+        gtk_box_append(GTK_BOX(tab->preview_body), child);
+    preview_set_views(tab, NULL);
 }
 
 static void details_reflow(SfTab *tab);
-static void detail_row(GtkGrid *grid, int *row, const char *key, const char *value);
+static void detail_row(GtkWidget *grid, int *row, const char *key, const char *value);
 
 /* An image's size, slotted in right after Size once the worker found it. */
 static void details_add_dimensions(SfTab *tab, int w, int h)
@@ -3407,7 +3516,7 @@ static void details_add_dimensions(SfTab *tab, int w, int h)
     }
     char *s = g_strdup_printf("%d × %d pixels", w, h);
     int at = row;
-    detail_row(GTK_GRID(tab->detail_grid), &at, "Dimensions", s);
+    detail_row(tab->detail_grid, &at, "Dimensions", s);
     g_free(s);
     for (GtkWidget *c = gtk_widget_get_first_child(tab->detail_grid); c;
          c = gtk_widget_get_next_sibling(c))
@@ -3847,14 +3956,14 @@ static void on_preview_done(GObject *source, GAsyncResult *res, gpointer data)
         }
         GtkWidget *switcher = gtk_stack_switcher_new();
         gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(stack));
-        gtk_widget_set_halign(switcher, GTK_ALIGN_CENTER);
         gtk_widget_add_css_class(switcher, "sf-views");
-        GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-        gtk_box_append(GTK_BOX(box), switcher);
-        gtk_box_append(GTK_BOX(box), stack);
-        preview_set(tab, box);
+        preview_set(tab, stack);
+        preview_set_views(tab, switcher);  /* in the bar, between Open and Delete */
     }
-    if (nv == 0 && r->count >= 0) {
+    if (nv == 0 && r->count > 0 && r->entries) {
+        g_object_set_data(G_OBJECT(tab->preview), "sf-caption", NULL);
+        preview_set(tab, folder_preview_new(r->entries, r->count));
+    } else if (nv == 0 && r->count >= 0) {
         GtkWidget *caption = g_object_get_data(G_OBJECT(tab->preview), "sf-caption");
         if (caption) {
             char *s = r->count == 0 ? g_strdup("Empty folder")
@@ -3867,7 +3976,21 @@ static void on_preview_done(GObject *source, GAsyncResult *res, gpointer data)
     tab_unref(tab);
 }
 
-static void detail_row(GtkGrid *grid, int *row, const char *key, const char *value)
+static void detail_row_widget(GtkWidget *grid, int *row, const char *key, GtkWidget *v)
+{
+    GtkWidget *k = gtk_label_new(key);
+    gtk_label_set_xalign(GTK_LABEL(k), 1.0f);
+    gtk_widget_add_css_class(k, "sf-key");
+    gtk_widget_set_valign(k, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(v, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(grid), k);
+    gtk_box_append(GTK_BOX(grid), v);
+    g_object_set_data(G_OBJECT(k), "sf-value", v);
+    g_object_set_data(G_OBJECT(k), "sf-index", GINT_TO_POINTER(*row * 2));
+    (*row)++;
+}
+
+static void detail_row(GtkWidget *grid, int *row, const char *key, const char *value)
 {
     if (!value || !*value)
         return;
@@ -3885,8 +4008,8 @@ static void detail_row(GtkGrid *grid, int *row, const char *key, const char *val
     gtk_label_set_max_width_chars(GTK_LABEL(v), 40);
     gtk_widget_set_valign(v, GTK_ALIGN_START);  /* level with its key when a row is taller */
     gtk_widget_add_css_class(v, "sf-val");
-    gtk_grid_attach(grid, k, 0, *row, 1, 1);
-    gtk_grid_attach(grid, v, 1, *row, 1, 1);
+    gtk_box_append(GTK_BOX(grid), k);
+    gtk_box_append(GTK_BOX(grid), v);
     g_object_set_data(G_OBJECT(k), "sf-value", v);
     g_object_set_data(G_OBJECT(k), "sf-index", GINT_TO_POINTER(*row * 2));  /* odd: inserted later */
     (*row)++;
@@ -3898,6 +4021,178 @@ static int fact_index_cmp(gconstpointer a, gconstpointer b)
 {
     return GPOINTER_TO_INT(g_object_get_data(*(GObject **)a, "sf-index")) -
            GPOINTER_TO_INT(g_object_get_data(*(GObject **)b, "sf-index"));
+}
+
+/*
+ * The facts: key/value pairs in one to a few columns, filled top to bottom,
+ * column after column. Each column stacks its own rows, so a tall control
+ * in one column leaves no gaps in another. Keys are right-aligned in their
+ * column, values left-aligned after them.
+ */
+#define FACT_KEY_GAP 10  /* key to value */
+#define FACT_ROW_GAP 5
+#define FACT_COL_GAP 30  /* between columns */
+#define FACT_MAX_COLS 8
+
+typedef struct {
+    int n, cols, rows;
+    GtkWidget **k, **v;
+    int keyw[FACT_MAX_COLS], valw[FACT_MAX_COLS], valmin[FACT_MAX_COLS];
+    int x0;  /* left of the first column */
+} Facts;
+
+static void facts_gather(GtkWidget *grid, Facts *f)
+{
+    GPtrArray *keys = g_ptr_array_new();
+    for (GtkWidget *c = gtk_widget_get_first_child(grid); c; c = gtk_widget_get_next_sibling(c))
+        if (g_object_get_data(G_OBJECT(c), "sf-value"))
+            g_ptr_array_add(keys, c);
+    g_ptr_array_sort(keys, fact_index_cmp);
+    f->n = (int)keys->len;
+    f->k = g_new(GtkWidget *, MAX(f->n, 1));
+    f->v = g_new(GtkWidget *, MAX(f->n, 1));
+    for (int i = 0; i < f->n; i++) {
+        f->k[i] = g_ptr_array_index(keys, i);
+        f->v[i] = g_object_get_data(G_OBJECT(f->k[i]), "sf-value");
+    }
+    g_ptr_array_unref(keys);
+    int cols = CLAMP(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(grid), "sf-cols")), 1,
+                     FACT_MAX_COLS);
+    f->rows = f->n ? (f->n + cols - 1) / cols : 1;
+    f->cols = f->n ? (f->n + f->rows - 1) / f->rows : 0;
+}
+
+static gboolean fact_spans(Facts *f, int i)
+{
+    return !gtk_widget_get_visible(f->k[i]);  /* its key hides while it spans */
+}
+
+static int fact_value_width(Facts *f, int i)
+{
+    int c = i / f->rows;
+    return fact_spans(f, i) ? f->keyw[c] + FACT_KEY_GAP + f->valw[c] : f->valw[c];
+}
+
+/* the columns' widths for a total width (-1: as wide as they like) */
+static void facts_widths(Facts *f, int width, int *min_out, int *nat_out)
+{
+    int min = 0, nat = 0;
+    int valnat[FACT_MAX_COLS] = { 0 }, spannat[FACT_MAX_COLS] = { 0 },
+        spanmin[FACT_MAX_COLS] = { 0 };
+    for (int c = 0; c < f->cols; c++)
+        f->keyw[c] = f->valmin[c] = 0;
+    for (int i = 0; i < f->n; i++) {
+        int c = i / f->rows, mn, nt;
+        gtk_widget_measure(f->v[i], GTK_ORIENTATION_HORIZONTAL, -1, &mn, &nt, NULL, NULL);
+        if (fact_spans(f, i)) {
+            spanmin[c] = MAX(spanmin[c], mn);
+            spannat[c] = MAX(spannat[c], nt);
+            continue;
+        }
+        f->valmin[c] = MAX(f->valmin[c], mn);
+        valnat[c] = MAX(valnat[c], nt);
+        gtk_widget_measure(f->k[i], GTK_ORIENTATION_HORIZONTAL, -1, NULL, &nt, NULL, NULL);
+        f->keyw[c] = MAX(f->keyw[c], nt);
+    }
+    for (int c = 0; c < f->cols; c++) {
+        /* a spanning value has the key's room and the value's together */
+        int fixed = f->keyw[c] + FACT_KEY_GAP;
+        f->valmin[c] = MAX(f->valmin[c], spanmin[c] - fixed);
+        valnat[c] = MAX(MAX(valnat[c], spannat[c] - fixed), f->valmin[c]);
+        int gap = c ? FACT_COL_GAP : 0;
+        min += gap + fixed + f->valmin[c];
+        nat += gap + fixed + valnat[c];
+        f->valw[c] = valnat[c];
+    }
+    if (min_out)
+        *min_out = min;
+    if (nat_out)
+        *nat_out = nat;
+    f->x0 = 0;
+    if (width < 0)
+        return;
+    if (width >= nat) {
+        f->x0 = (width - nat) / 2;  /* centred */
+        return;
+    }
+    /* too narrow: the values give up their extra width, in proportion */
+    int extra = nat - min, cut = nat - MAX(width, min);
+    for (int c = 0; c < f->cols && extra > 0; c++) {
+        int give = valnat[c] - f->valmin[c];
+        f->valw[c] = valnat[c] - (int)((gint64)cut * give / extra);
+    }
+}
+
+/* each fact's height at the widths found; returns the tallest column's */
+static int facts_heights(Facts *f, int *h)
+{
+    int total = 0, col_h = 0;
+    for (int i = 0; i < f->n; i++) {
+        int c = i / f->rows, vh, kh = 0;
+        if (i % f->rows == 0)
+            col_h = 0;
+        gtk_widget_measure(f->v[i], GTK_ORIENTATION_VERTICAL, fact_value_width(f, i),
+                           NULL, &vh, NULL, NULL);
+        if (!fact_spans(f, i))
+            gtk_widget_measure(f->k[i], GTK_ORIENTATION_VERTICAL, f->keyw[c],
+                               NULL, &kh, NULL, NULL);
+        h[i] = MAX(vh, kh);
+        col_h += (i % f->rows ? FACT_ROW_GAP : 0) + h[i];
+        total = MAX(total, col_h);
+    }
+    return total;
+}
+
+static void facts_free(Facts *f)
+{
+    g_free(f->k);
+    g_free(f->v);
+}
+
+static void facts_measure(GtkWidget *grid, GtkOrientation o, int for_size,
+                          int *min, int *nat, int *min_base, int *nat_base)
+{
+    Facts f;
+    facts_gather(grid, &f);
+    if (o == GTK_ORIENTATION_HORIZONTAL) {
+        facts_widths(&f, -1, min, nat);
+    } else {
+        facts_widths(&f, for_size, NULL, NULL);
+        int *h = g_new(int, MAX(f.n, 1));
+        *min = *nat = facts_heights(&f, h);
+        g_free(h);
+    }
+    *min_base = *nat_base = -1;
+    facts_free(&f);
+}
+
+static void facts_allocate(GtkWidget *grid, int width, int height, int baseline)
+{
+    (void)height; (void)baseline;
+    Facts f;
+    facts_gather(grid, &f);
+    facts_widths(&f, width, NULL, NULL);
+    int *h = g_new(int, MAX(f.n, 1));
+    facts_heights(&f, h);
+    int x = f.x0, y = 0;
+    for (int i = 0; i < f.n; i++) {
+        int c = i / f.rows;
+        if (i % f.rows == 0) {
+            if (c)
+                x += f.keyw[c - 1] + FACT_KEY_GAP + f.valw[c - 1] + FACT_COL_GAP;
+            y = 0;
+        }
+        if (fact_spans(&f, i)) {
+            gtk_widget_size_allocate(f.v[i], &(GtkAllocation){ x, y, fact_value_width(&f, i), h[i] }, -1);
+        } else {
+            gtk_widget_size_allocate(f.k[i], &(GtkAllocation){ x, y, f.keyw[c], h[i] }, -1);
+            gtk_widget_size_allocate(f.v[i], &(GtkAllocation){
+                x + f.keyw[c] + FACT_KEY_GAP, y, f.valw[c], h[i] }, -1);
+        }
+        y += h[i] + FACT_ROW_GAP;
+    }
+    g_free(h);
+    facts_free(&f);
 }
 
 /* Flow the facts into as many columns as the pane has room for, centred:
@@ -3912,44 +4207,1006 @@ static void details_reflow(SfTab *tab)
             g_ptr_array_add(keys, c);
     g_ptr_array_sort(keys, fact_index_cmp);
     int n = (int)keys->len;
-    int cols = CLAMP((details_width - 32) / FACT_COLUMN_WIDTH, 1, MAX(1, n / 3));
-    int rows = n ? (n + cols - 1) / cols : 0;
-    if (rows)
-        cols = (n + rows - 1) / rows;  /* the columns actually filled */
-    GtkLayoutManager *lm = gtk_widget_get_layout_manager(grid);
-    if (n) {
-        GtkWidget *spacer[2] = { NULL, NULL };
-        for (GtkWidget *c = gtk_widget_get_first_child(grid); c; c = gtk_widget_get_next_sibling(c))
-            if (g_object_get_data(G_OBJECT(c), "sf-spacer"))
-                spacer[GPOINTER_TO_INT(g_object_get_data(G_OBJECT(c), "sf-spacer")) - 1] = c;
-        for (int i = 0; i < 2; i++) {
-            if (!spacer[i]) {
-                spacer[i] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-                gtk_widget_set_hexpand(spacer[i], TRUE);
-                g_object_set_data(G_OBJECT(spacer[i]), "sf-spacer", GINT_TO_POINTER(i + 1));
-                gtk_grid_attach(GTK_GRID(grid), spacer[i], 0, 0, 1, 1);
-            }
-            GtkGridLayoutChild *sc = GTK_GRID_LAYOUT_CHILD(
-                gtk_layout_manager_get_layout_child(lm, spacer[i]));
-            gtk_grid_layout_child_set_column(sc, i ? cols * 2 + 1 : 0);
-        }
-    }
+    /* a column is as wide as its widest control needs (text wraps instead) */
+    int need = FACT_COLUMN_WIDTH;
     for (int i = 0; i < n; i++) {
         GtkWidget *k = g_ptr_array_index(keys, i);
         GtkWidget *v = g_object_get_data(G_OBJECT(k), "sf-value");
-        int col = i / rows, row = i % rows;
-        GtkGridLayoutChild *kc = GTK_GRID_LAYOUT_CHILD(gtk_layout_manager_get_layout_child(lm, k));
-        GtkGridLayoutChild *vc = GTK_GRID_LAYOUT_CHILD(gtk_layout_manager_get_layout_child(lm, v));
-        gtk_grid_layout_child_set_column(kc, col * 2 + 1);
-        gtk_grid_layout_child_set_row(kc, row);
-        gtk_grid_layout_child_set_column(vc, col * 2 + 2);
-        gtk_grid_layout_child_set_row(vc, row);
-        gtk_widget_set_margin_start(k, col ? 20 : 0);  /* a gap between columns */
+        if (GTK_IS_LABEL(v) || g_object_get_data(G_OBJECT(v), "sf-span"))
+            continue;  /* text wraps; a spanning control has its key's room too */
+        int kn, vn;
+        gtk_widget_measure(k, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &kn, NULL, NULL);
+        gtk_widget_measure(v, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &vn, NULL, NULL);
+        need = MAX(need, kn + vn + 30);  /* the spacing and the gap between columns */
     }
+    int cols = CLAMP((details_width - 32) / need, 1, MAX(1, n / 3));
+    g_object_set_data(G_OBJECT(grid), "sf-cols", GINT_TO_POINTER(cols));
+    /* a value that spans takes its key's place: the key hides */
+    for (int i = 0; i < n; i++) {
+        GtkWidget *k = g_ptr_array_index(keys, i);
+        GtkWidget *v = g_object_get_data(G_OBJECT(k), "sf-value");
+        gtk_widget_set_visible(k, !g_object_get_data(G_OBJECT(v), "sf-span"));
+    }
+    gtk_widget_queue_resize(grid);
     g_ptr_array_unref(keys);
 }
 
-static void detail_date(GtkGrid *grid, int *row, const char *key, GFileInfo *info,
+/*
+ * Rename in place: the pen after the name turns it into a field, with a
+ * check to confirm and a cross to cancel. Escape, or clicking or tabbing
+ * away, cancels too.
+ */
+static gboolean name_editing(SfTab *tab)
+{
+    return g_str_equal(gtk_stack_get_visible_child_name(GTK_STACK(tab->name_stack)), "edit");
+}
+
+static void create_end(SfTab *tab);
+
+static void name_edit_end(SfTab *tab)
+{
+    if (tab->creating) {
+        create_end(tab);  /* it calls back here once it has left the form */
+        return;
+    }
+    /* the field goes away: give the keyboard back to the list */
+    GtkRoot *root = gtk_widget_get_root(tab->name_entry);
+    GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+    if (focus && (focus == tab->name_entry || gtk_widget_is_ancestor(focus, tab->name_entry)))
+        gtk_widget_grab_focus(GTK_WIDGET(tab->view));
+    tab->renaming = FALSE;
+    gtk_widget_set_sensitive(tab->name_entry, TRUE);
+    gtk_widget_remove_css_class(tab->name_entry, "error");
+    hint_hide(tab->win, tab->name_entry);
+    gtk_stack_set_visible_child_name(GTK_STACK(tab->name_stack), "view");
+}
+
+/* What the pen renames, if anything; editing it carries on. */
+static void name_set_target(SfTab *tab, GFile *file)
+{
+    if (name_editing(tab) && !(file && files_equal(file, tab->rename_file)))
+        name_edit_end(tab);
+    g_set_object(&tab->rename_file, file);
+    gtk_widget_set_visible(tab->name_pen, file != NULL);
+}
+
+static void name_edit_error(SfTab *tab, const char *msg)
+{
+    gtk_widget_add_css_class(tab->name_entry, "error");
+    hint_show(tab->win, tab->name_entry, msg);
+}
+
+static void on_copy_location(GtkButton *button, SfTab *tab)
+{
+    gtk_widget_activate_action(GTK_WIDGET(button), "sf.copy-path", NULL);
+    hint_show(tab->win, GTK_WIDGET(button), "Location copied");
+}
+
+static void on_name_pen(GtkButton *button, SfTab *tab)
+{
+    (void)button;
+    if (!tab->rename_file)
+        return;
+    const char *name = gtk_label_get_text(GTK_LABEL(tab->detail_name));
+    gtk_editable_set_text(GTK_EDITABLE(tab->name_entry), name);
+    gtk_stack_set_visible_child_name(GTK_STACK(tab->name_stack), "edit");
+    gtk_widget_grab_focus(tab->name_entry);
+    /* the name without its extension, ready to type over */
+    const char *dot = strrchr(name, '.');
+    int end = dot && dot != name && g_file_query_file_type(tab->rename_file,
+                  G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) != G_FILE_TYPE_DIRECTORY
+            ? (int)g_utf8_pointer_to_offset(name, dot) : -1;
+    gtk_editable_select_region(GTK_EDITABLE(tab->name_entry), 0, end);
+}
+
+static void on_name_renamed(GObject *source, GAsyncResult *res, gpointer data)
+{
+    SfTab *tab = data;
+    GError *e = NULL;
+    GFile *f = g_file_set_display_name_finish(G_FILE(source), res, &e);
+    if (tab_live(tab) && tab->renaming) {
+        if (f) {
+            name_edit_end(tab);
+            list_select_soon(tab, f);
+        } else {
+            tab->renaming = FALSE;
+            gtk_widget_set_sensitive(tab->name_entry, TRUE);
+            gtk_widget_grab_focus(tab->name_entry);
+            name_edit_error(tab, e->message);
+        }
+    }
+    g_clear_error(&e);
+    g_clear_object(&f);
+    tab_unref(tab);
+}
+
+static void create_confirm(SfTab *tab);
+
+static void name_confirm(SfTab *tab)
+{
+    if (tab->creating) {
+        create_confirm(tab);
+        return;
+    }
+    if (tab->renaming || !tab->rename_file)
+        return;
+    char *name = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(tab->name_entry))));
+    if (!*name) {
+        name_edit_error(tab, "Enter a name.");
+    } else if (strchr(name, '/')) {
+        name_edit_error(tab, "Names can't contain “/”.");
+    } else if (g_str_equal(name, ".") || g_str_equal(name, "..")) {
+        name_edit_error(tab, "“.” and “..” are reserved names.");
+    } else if (g_str_equal(name, gtk_label_get_text(GTK_LABEL(tab->detail_name)))) {
+        name_edit_end(tab);
+    } else {
+        tab->renaming = TRUE;
+        gtk_widget_set_sensitive(tab->name_entry, FALSE);
+        g_file_set_display_name_async(tab->rename_file, name, G_PRIORITY_DEFAULT, NULL,
+                                      on_name_renamed, tab_ref(tab));
+    }
+    g_free(name);
+}
+
+static void on_name_check(GtkButton *b, SfTab *tab) { (void)b; name_confirm(tab); }
+
+/* Typing again clears an error. */
+static void on_name_changed(GtkEditable *e, SfTab *tab)
+{
+    (void)e;
+    gtk_widget_remove_css_class(tab->name_entry, "error");
+    hint_hide(tab->win, tab->name_entry);
+}
+static void on_name_activate(GtkEntry *e, SfTab *tab) { (void)e; name_confirm(tab); }
+
+static void on_name_cross(GtkButton *b, SfTab *tab)
+{
+    (void)b;
+    if (!tab->renaming && !tab->create_busy)
+        name_edit_end(tab);
+}
+
+static gboolean on_name_key(GtkEventControllerKey *c, guint key, guint code,
+                            GdkModifierType mods, SfTab *tab)
+{
+    (void)c; (void)code; (void)mods;
+    if (key != GDK_KEY_Escape)
+        return FALSE;
+    if (!tab->renaming && !tab->create_busy)
+        name_edit_end(tab);
+    return TRUE;
+}
+
+static void on_name_focus_leave(GtkEventControllerFocus *c, SfTab *tab)
+{
+    (void)c;
+    /* the form's drop-downs take the focus: only a click elsewhere ends it */
+    if (name_editing(tab) && !tab->renaming && !tab->creating)
+        name_edit_end(tab);
+}
+
+/* A click anywhere but on the editor cancels it. */
+static gboolean delete_confirming(SfTab *tab);
+static void delete_confirm_end(SfTab *tab);
+
+static void on_page_press(GtkGestureClick *g, int n, double x, double y, SfTab *tab)
+{
+    (void)n;
+    GtkWidget *page = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
+    GtkWidget *hit = gtk_widget_pick(page, x, y, GTK_PICK_DEFAULT);
+    if (delete_confirming(tab)) {
+        GtkWidget *confirm = gtk_stack_get_child_by_name(GTK_STACK(tab->bar_stack), "confirm");
+        if (!hit || !(hit == confirm || gtk_widget_is_ancestor(hit, confirm)))
+            delete_confirm_end(tab);
+    }
+    if (tab->creating) {
+        /* the form is the whole pane, and the row that opened it */
+        GtkWidget *pane = tab->details;
+        if (!tab->create_busy && hit && !(gtk_widget_is_ancestor(hit, pane) ||
+                                          hit == tab->new_row ||
+                                          gtk_widget_is_ancestor(hit, tab->new_row)))
+            create_end(tab);
+        return;
+    }
+    if (!name_editing(tab) || tab->renaming)
+        return;
+    GtkWidget *editor = gtk_stack_get_visible_child(GTK_STACK(tab->name_stack));
+    if (!hit || !(hit == editor || gtk_widget_is_ancestor(hit, editor)))
+        name_edit_end(tab);
+}
+
+static GList *apps_for_type(const char *ct);
+
+static void details_clear_apps(SfTab *tab)
+{
+    tab->app_drop = NULL;  /* the grid owns it */
+    g_clear_pointer(&tab->open_apps, g_ptr_array_unref);
+    g_clear_object(&tab->open_file);
+    preview_bar_update(tab);
+}
+
+/* A row of the Application drop-down: the app's icon and name. */
+static void app_item_setup(GtkSignalListItemFactory *f, GtkListItem *item, gpointer data)
+{
+    (void)f; (void)data;
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *icon = gtk_image_new();
+    gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
+    GtkWidget *label = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+    gtk_box_append(GTK_BOX(box), icon);
+    gtk_box_append(GTK_BOX(box), label);
+    gtk_list_item_set_child(item, box);
+}
+
+static void app_item_bind(GtkSignalListItemFactory *f, GtkListItem *item, gpointer data)
+{
+    (void)f; (void)data;
+    GAppInfo *app = gtk_list_item_get_item(item);
+    GtkWidget *icon = gtk_widget_get_first_child(gtk_list_item_get_child(item));
+    GtkWidget *label = gtk_widget_get_next_sibling(icon);
+    GIcon *gicon = g_app_info_get_icon(app);
+    if (gicon)
+        gtk_image_set_from_gicon(GTK_IMAGE(icon), gicon);
+    else
+        gtk_image_set_from_icon_name(GTK_IMAGE(icon), "application-x-executable");
+    gtk_label_set_text(GTK_LABEL(label), g_app_info_get_display_name(app));
+}
+
+/* The Application fact: the apps for the file, the default chosen. */
+static void details_add_apps(SfTab *tab, int *row, GFile *file, const char *ct)
+{
+    GList *apps = apps_for_type(ct);
+    GListStore *store = g_list_store_new(G_TYPE_APP_INFO);
+    tab->open_apps = g_ptr_array_new_with_free_func(g_object_unref);
+    for (GList *l = apps; l; l = l->next) {
+        if (!g_app_info_should_show(l->data) && l != apps)
+            continue;  /* the default always shows */
+        g_list_store_append(store, l->data);
+        g_ptr_array_add(tab->open_apps, g_object_ref(l->data));
+    }
+    g_list_free_full(apps, g_object_unref);
+    if (tab->open_apps->len == 0) {
+        g_object_unref(store);
+        details_clear_apps(tab);
+        return;
+    }
+    tab->app_drop = gtk_drop_down_new(G_LIST_MODEL(store), NULL);  /* takes store */
+    GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
+    g_signal_connect(factory, "setup", G_CALLBACK(app_item_setup), NULL);
+    g_signal_connect(factory, "bind", G_CALLBACK(app_item_bind), NULL);
+    gtk_drop_down_set_factory(GTK_DROP_DOWN(tab->app_drop), factory);
+    g_object_unref(factory);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(tab->app_drop), 0);
+    gtk_widget_set_halign(tab->app_drop, GTK_ALIGN_START);
+    gtk_widget_set_focusable(tab->app_drop, FALSE);
+    gtk_widget_add_css_class(tab->app_drop, "sf-app");
+    g_set_object(&tab->open_file, file);
+    detail_row_widget(tab->detail_grid, row, "Application", tab->app_drop);
+    preview_bar_update(tab);
+}
+
+/*
+ * Delete asks in place: the bar above the preview becomes "Confirm delete,
+ * can't be undone." with a check and a cross. The check or Enter deletes;
+ * the cross, Escape, a click elsewhere or another selection cancels.
+ */
+static gboolean delete_confirming(SfTab *tab)
+{
+    return tab->delete_files != NULL;
+}
+
+static void delete_confirm_end(SfTab *tab)
+{
+    g_clear_pointer(&tab->delete_files, g_ptr_array_unref);
+    gtk_stack_set_visible_child_name(GTK_STACK(tab->bar_stack), "buttons");
+}
+
+static void delete_confirm_start(SfTab *tab)
+{
+    GPtrArray *files = selected_files(tab);
+    if (!files->len) {
+        g_ptr_array_unref(files);
+        return;
+    }
+    g_clear_pointer(&tab->delete_files, g_ptr_array_unref);
+    tab->delete_files = files;
+    gtk_stack_set_visible_child_name(GTK_STACK(tab->bar_stack), "confirm");
+}
+
+static void delete_confirm_yes(SfTab *tab)
+{
+    if (!tab->delete_files)
+        return;
+    job_start(tab->win, OP_DELETE, g_ptr_array_ref(tab->delete_files), NULL);
+    delete_confirm_end(tab);
+    /* what was selected is going: show the folder instead */
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(tab->selection));
+}
+
+static void on_delete_clicked(GtkButton *b, SfTab *tab) { (void)b; delete_confirm_start(tab); }
+static void on_delete_yes(GtkButton *b, SfTab *tab)     { (void)b; delete_confirm_yes(tab); }
+static void on_delete_no(GtkButton *b, SfTab *tab)      { (void)b; delete_confirm_end(tab); }
+
+/* While confirming, Enter deletes and Escape cancels, wherever the focus is. */
+static gboolean on_page_key(GtkEventControllerKey *c, guint key, guint code,
+                            GdkModifierType mods, SfTab *tab)
+{
+    (void)c; (void)code; (void)mods;
+    if (!delete_confirming(tab))
+        return FALSE;
+    if (key == GDK_KEY_Return || key == GDK_KEY_KP_Enter) {
+        delete_confirm_yes(tab);
+        return TRUE;
+    }
+    if (key == GDK_KEY_Escape) {
+        delete_confirm_end(tab);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Open: the file, with the app chosen in the facts. */
+static void on_open_clicked(GtkButton *button, SfTab *tab)
+{
+    (void)button;
+    if (!tab->app_drop || !tab->open_apps || !tab->open_file)
+        return;
+    guint i = gtk_drop_down_get_selected(GTK_DROP_DOWN(tab->app_drop));
+    if (i >= tab->open_apps->len)
+        return;
+    GAppInfo *app = g_ptr_array_index(tab->open_apps, i);
+    GList *files = g_list_append(NULL, tab->open_file);
+    GdkAppLaunchContext *ctx = gdk_display_get_app_launch_context(
+        gtk_widget_get_display(GTK_WIDGET(button)));
+    GError *err = NULL;
+    if (!g_app_info_launch(app, files, G_APP_LAUNCH_CONTEXT(ctx), &err)) {
+        g_warning("could not open file with %s: %s", g_app_info_get_id(app), err->message);
+        g_error_free(err);
+    }
+    g_object_unref(ctx);
+    g_list_free(files);
+}
+
+/*
+ * Permissions, owner and group as drop-downs. Choosing another value shows
+ * a check and a cross after it: the check applies it, the cross puts the
+ * old value back. In the form for a new item they just set what it gets.
+ */
+typedef enum { ATTR_MODE, ATTR_UID, ATTR_GID } AttrKind;
+
+static const char *const attr_names[] = {
+    G_FILE_ATTRIBUTE_UNIX_MODE, G_FILE_ATTRIBUTE_UNIX_UID, G_FILE_ATTRIBUTE_UNIX_GID,
+};
+
+typedef struct {
+    SfTab     *tab;      /* borrowed: the grid goes before the tab */
+    AttrKind   kind;
+    GFile     *file;     /* NULL in the form: nothing to apply to yet */
+    GArray    *values;   /* guint32, in the order the drop-down lists them */
+    guint      orig;
+    GtkWidget *drop, *yes, *no;
+} AttrEdit;
+
+static void attr_edit_free(gpointer data)
+{
+    AttrEdit *ae = data;
+    g_clear_object(&ae->file);
+    g_array_unref(ae->values);
+    g_free(ae);
+}
+
+static guint32 attr_value(AttrEdit *ae)
+{
+    guint i = gtk_drop_down_get_selected(GTK_DROP_DOWN(ae->drop));
+    return g_array_index(ae->values, guint32, i < ae->values->len ? i : ae->orig);
+}
+
+static void on_attr_selected(GtkDropDown *d, GParamSpec *pspec, AttrEdit *ae)
+{
+    (void)pspec;
+    gboolean changed = ae->file && gtk_drop_down_get_selected(d) != ae->orig;
+    gtk_widget_set_visible(ae->yes, changed);
+    gtk_widget_set_visible(ae->no, changed);
+}
+
+static void on_attr_applied(GObject *source, GAsyncResult *res, gpointer data)
+{
+    SfTab *tab = data;
+    GError *e = NULL;
+    GFileInfo *info = NULL;
+    if (!g_file_set_attributes_finish(G_FILE(source), res, &info, &e) && tab_live(tab))
+        hint_show(tab->win, tab->detail_grid, e->message);
+    if (tab_live(tab))
+        details_update(tab);  /* shows what the file has now */
+    g_clear_error(&e);
+    g_clear_object(&info);
+    tab_unref(tab);
+}
+
+static void on_attr_yes(GtkButton *b, AttrEdit *ae)
+{
+    (void)b;
+    GFileInfo *info = g_file_info_new();
+    g_file_info_set_attribute_uint32(info, attr_names[ae->kind], attr_value(ae));
+    gtk_widget_set_sensitive(ae->drop, FALSE);
+    gtk_widget_set_visible(ae->yes, FALSE);
+    gtk_widget_set_visible(ae->no, FALSE);
+    g_file_set_attributes_async(ae->file, info, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
+                                G_PRIORITY_DEFAULT, NULL, on_attr_applied, tab_ref(ae->tab));
+    g_object_unref(info);
+}
+
+static void on_attr_no(GtkButton *b, AttrEdit *ae)
+{
+    (void)b;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(ae->drop), ae->orig);
+}
+
+static GtkWidget *small_glyph_button(SfTab *tab, Glyph glyph, const char *hint)
+{
+    GtkWidget *b = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(b), glyph_new(glyph));
+    gtk_widget_add_css_class(b, "sf-name-button");
+    gtk_widget_set_focusable(b, FALSE);
+    gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+    hint_attach(tab->win, b, hint);
+    return b;
+}
+
+/* A fact whose value is chosen from labels, each standing for a value. */
+static AttrEdit *detail_attr_row(SfTab *tab, int *row, const char *key, AttrKind kind,
+                                 GFile *file, GPtrArray *labels, GArray *values, guint current)
+{
+    AttrEdit *ae = g_new0(AttrEdit, 1);
+    ae->tab = tab;
+    ae->kind = kind;
+    ae->file = file ? g_object_ref(file) : NULL;
+    ae->values = g_array_ref(values);
+    ae->orig = current;
+    g_ptr_array_add(labels, NULL);
+    ae->drop = gtk_drop_down_new_from_strings((const char *const *)labels->pdata);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(ae->drop), current);
+    gtk_widget_set_focusable(ae->drop, FALSE);
+    gtk_widget_add_css_class(ae->drop, "sf-app");
+    ae->yes = small_glyph_button(tab, GLYPH_CHECK, "Apply");
+    ae->no = small_glyph_button(tab, GLYPH_CLOSE, "Cancel");
+    gtk_widget_set_visible(ae->yes, FALSE);
+    gtk_widget_set_visible(ae->no, FALSE);
+    g_signal_connect(ae->drop, "notify::selected", G_CALLBACK(on_attr_selected), ae);
+    g_signal_connect(ae->yes, "clicked", G_CALLBACK(on_attr_yes), ae);
+    g_signal_connect(ae->no, "clicked", G_CALLBACK(on_attr_no), ae);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_halign(box, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(box), ae->drop);
+    gtk_box_append(GTK_BOX(box), ae->yes);
+    gtk_box_append(GTK_BOX(box), ae->no);
+    g_object_set_data_full(G_OBJECT(box), "sf-attr", ae, attr_edit_free);
+    detail_row_widget(tab->detail_grid, row, key, box);
+    return ae;
+}
+
+/* "rw-r--r--  (0644)" */
+static char *format_perm(guint32 perm)
+{
+    char *full = format_mode(perm & 07777);  /* "-rw-…": drop the type */
+    char *s = g_strdup(full + 1);
+    g_free(full);
+    return s;
+}
+
+/* "name (1000)", or the number alone for an id without a name */
+static char *id_label(const char *name, guint32 id)
+{
+    return name ? g_strdup_printf("%s (%u)", name, id) : g_strdup_printf("%u", id);
+}
+
+/* an owner or group as text: "name (1000)" when the number is known */
+static void detail_id_row(GtkWidget *grid, int *row, const char *key, GFileInfo *info,
+                          const char *name_attr, const char *id_attr)
+{
+    const char *name = g_file_info_get_attribute_string(info, name_attr);
+    if (!g_file_info_has_attribute(info, id_attr)) {
+        detail_row(grid, row, key, name);
+        return;
+    }
+    char *s = id_label(name, g_file_info_get_attribute_uint32(info, id_attr));
+    detail_row(grid, row, key, s);
+    g_free(s);
+}
+
+/* put the current id first, adding it when the list lacks it */
+static void current_first(GArray *values, GPtrArray *labels, guint32 v, char *label)
+{
+    for (guint i = 0; i < values->len; i++) {
+        if (g_array_index(values, guint32, i) != v)
+            continue;
+        g_array_remove_index(values, i);
+        g_free(label);
+        label = g_ptr_array_steal_index(labels, i);
+        break;
+    }
+    g_array_prepend_val(values, v);
+    g_ptr_array_insert(labels, 0, label);
+}
+
+/*
+ * Permissions: the mode as text with a pen after it. The pen swaps it for a
+ * row of small buttons, one per letter of rw-r--r--, that turn a permission
+ * on or off. Each execute button goes round -, x, s, S (t, T for others):
+ * execute, then with setuid, setgid or the sticky bit, then that bit alone.
+ * A check applies the new mode, a cross keeps the old one. In the form for
+ * a new item the buttons show at once and save applies them.
+ */
+typedef struct {
+    SfTab     *tab;
+    GFile     *file;    /* NULL in the form */
+    guint32    orig, mode;
+    GtkWidget *stack, *text, *octal;
+    GtkWidget *bits[9];
+} PermEdit;
+
+static const guint32 perm_special[3] = { S_ISUID, S_ISGID, S_ISVTX };
+
+static void perm_edit_free(gpointer data)
+{
+    PermEdit *pe = data;
+    g_clear_object(&pe->file);
+    g_free(pe);
+}
+
+static char perm_char(guint32 mode, int i)
+{
+    static const char rwx[] = "rwxrwxrwx";
+    if (i % 3 != 2)
+        return (mode & (0400 >> i)) ? rwx[i] : '-';
+    gboolean x = mode & (0400 >> i), sp = mode & perm_special[i / 3];
+    char c = i == 8 ? 't' : 's';
+    return sp ? (x ? c : (char)(c - 'a' + 'A')) : (x ? 'x' : '-');
+}
+
+static void perm_refresh(PermEdit *pe)
+{
+    for (int i = 0; i < 9; i++) {
+        char c[2] = { perm_char(pe->mode, i), '\0' };
+        gtk_button_set_label(GTK_BUTTON(pe->bits[i]), c);
+        if (c[0] != '-')
+            gtk_widget_add_css_class(pe->bits[i], "sf-on");
+        else
+            gtk_widget_remove_css_class(pe->bits[i], "sf-on");
+    }
+    char *o = g_strdup_printf("(%04o)", pe->mode & 07777);
+    gtk_label_set_text(GTK_LABEL(pe->octal), o);
+    g_free(o);
+}
+
+static void on_perm_bit(GtkButton *b, PermEdit *pe)
+{
+    int i = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "sf-bit"));
+    guint32 bit = 0400 >> i;
+    if (i % 3 != 2) {
+        pe->mode ^= bit;
+    } else {
+        /* -  →  x  →  x+special  →  special  →  - */
+        guint32 sp = perm_special[i / 3];
+        gboolean x = pe->mode & bit, s = pe->mode & sp;
+        if (!x && !s)      pe->mode |= bit;
+        else if (x && !s)  pe->mode |= sp;
+        else if (x && s)   pe->mode &= ~bit;
+        else               pe->mode &= ~sp;
+    }
+    perm_refresh(pe);
+}
+
+static void on_perm_pen(GtkButton *b, PermEdit *pe)
+{
+    (void)b;
+    pe->mode = pe->orig;
+    perm_refresh(pe);
+    gtk_stack_set_visible_child_name(GTK_STACK(pe->stack), "edit");
+    /* the buttons take the label's place too, so the columns keep their width */
+    g_object_set_data(G_OBJECT(pe->stack), "sf-span", GINT_TO_POINTER(1));
+    details_reflow(pe->tab);
+}
+
+static void on_perm_no(GtkButton *b, PermEdit *pe)
+{
+    (void)b;
+    pe->mode = pe->orig;
+    perm_refresh(pe);
+    gtk_stack_set_visible_child_name(GTK_STACK(pe->stack), "view");
+    g_object_set_data(G_OBJECT(pe->stack), "sf-span", NULL);
+    details_reflow(pe->tab);
+}
+
+static void on_perm_yes(GtkButton *b, PermEdit *pe)
+{
+    (void)b;
+    if (pe->mode == pe->orig) {
+        on_perm_no(NULL, pe);
+        return;
+    }
+    GFileInfo *info = g_file_info_new();
+    g_file_info_set_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_MODE, pe->mode & 07777);
+    gtk_widget_set_sensitive(pe->stack, FALSE);
+    g_file_set_attributes_async(pe->file, info, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
+                                G_PRIORITY_DEFAULT, NULL, on_attr_applied, tab_ref(pe->tab));
+    g_object_unref(info);
+}
+
+static PermEdit *detail_perm_row(SfTab *tab, int *row, GFile *file, guint32 perm,
+                                 gboolean dir)
+{
+    /* each hint lists the states its button goes round */
+    static const char *const who[3] = { "Owner", "Group", "Others" };
+    static const char *const special[3] = { "setuid", "setgid", "sticky" };
+    const char *what[3] = { dir ? "list" : "read", dir ? "add/remove" : "write",
+                            dir ? "navigate" : "execute" };
+    PermEdit *pe = g_new0(PermEdit, 1);
+    pe->tab = tab;
+    pe->file = file ? g_object_ref(file) : NULL;
+    pe->orig = pe->mode = perm & 07777;
+
+    /* editing: three groups of three buttons, the octal, then ✓ ✗ */
+    GtkWidget *edit = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    for (int g = 0; g < 3; g++) {
+        GtkWidget *group = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+        for (int k = 0; k < 3; k++) {
+            int i = g * 3 + k;
+            GtkWidget *b = pe->bits[i] = gtk_button_new_with_label("-");
+            gtk_widget_add_css_class(b, "sf-perm-bit");
+            gtk_widget_set_focusable(b, FALSE);
+            g_object_set_data(G_OBJECT(b), "sf-bit", GINT_TO_POINTER(i));
+            g_signal_connect(b, "clicked", G_CALLBACK(on_perm_bit), pe);
+            char *hint = k < 2
+                ? g_strdup_printf("%s: -, %s", who[g], what[k])
+                : g_strdup_printf("%s: -, %s, %s/%s, %s", who[g], what[k], special[g],
+                                  what[k], special[g]);
+            hint_attach(tab->win, b, hint);
+            g_free(hint);
+            gtk_box_append(GTK_BOX(group), b);
+        }
+        gtk_box_append(GTK_BOX(edit), group);
+    }
+    pe->octal = gtk_label_new(NULL);
+    gtk_widget_add_css_class(pe->octal, "sf-val");
+    gtk_box_append(GTK_BOX(edit), pe->octal);
+    if (file) {
+        GtkWidget *yes = small_glyph_button(tab, GLYPH_CHECK, "Apply");
+        GtkWidget *no = small_glyph_button(tab, GLYPH_CLOSE, "Cancel");
+        g_signal_connect(yes, "clicked", G_CALLBACK(on_perm_yes), pe);
+        g_signal_connect(no, "clicked", G_CALLBACK(on_perm_no), pe);
+        GtkWidget *answer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+        gtk_box_append(GTK_BOX(answer), yes);
+        gtk_box_append(GTK_BOX(answer), no);
+        gtk_box_append(GTK_BOX(edit), answer);
+    }
+
+    /* showing: the mode as text, and the pen */
+    char *s = format_perm(pe->orig);
+    pe->text = gtk_label_new(s);
+    g_free(s);
+    gtk_widget_add_css_class(pe->text, "sf-val");
+    GtkWidget *pen = small_glyph_button(tab, GLYPH_PEN, "Change permissions");
+    g_signal_connect(pen, "clicked", G_CALLBACK(on_perm_pen), pe);
+    GtkWidget *view = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_box_append(GTK_BOX(view), pe->text);
+    gtk_box_append(GTK_BOX(view), pen);
+
+    pe->stack = gtk_stack_new();
+    gtk_stack_set_hhomogeneous(GTK_STACK(pe->stack), FALSE);
+    gtk_widget_set_halign(pe->stack, GTK_ALIGN_START);
+    gtk_stack_add_named(GTK_STACK(pe->stack), view, "view");
+    gtk_stack_add_named(GTK_STACK(pe->stack), edit, "edit");
+    gtk_stack_set_visible_child_name(GTK_STACK(pe->stack), file ? "view" : "edit");
+    perm_refresh(pe);
+    g_object_set_data_full(G_OBJECT(pe->stack), "sf-perm", pe, perm_edit_free);
+    detail_row_widget(tab->detail_grid, row, "Permissions", pe->stack);
+    return pe;
+}
+
+/* Root may give a file to anyone: the people with a login, and root. */
+static AttrEdit *detail_owner_row(SfTab *tab, int *row, GFile *file, guint32 uid)
+{
+    GArray *values = g_array_new(FALSE, FALSE, sizeof(guint32));
+    GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
+    setpwent();
+    for (struct passwd *pw; (pw = getpwent()); ) {
+        if (pw->pw_uid != 0 && (pw->pw_uid < 1000 || pw->pw_uid >= 65534))
+            continue;
+        g_array_append_val(values, pw->pw_uid);
+        g_ptr_array_add(labels, id_label(pw->pw_name, pw->pw_uid));
+    }
+    endpwent();
+    struct passwd *pw = getpwuid(uid);
+    current_first(values, labels, uid, id_label(pw ? pw->pw_name : NULL, uid));
+    AttrEdit *ae = detail_attr_row(tab, row, "Owner", ATTR_UID, file, labels, values, 0);
+    g_ptr_array_unref(labels);
+    g_array_unref(values);
+    return ae;
+}
+
+/* The groups the file can go to: all for root, else the user's own. */
+static AttrEdit *detail_group_row(SfTab *tab, int *row, GFile *file, guint32 gid)
+{
+    GArray *values = g_array_new(FALSE, FALSE, sizeof(guint32));
+    GPtrArray *labels = g_ptr_array_new_with_free_func(g_free);
+    if (geteuid() == 0) {
+        setgrent();
+        for (struct group *gr; (gr = getgrent()); ) {
+            g_array_append_val(values, gr->gr_gid);
+            g_ptr_array_add(labels, id_label(gr->gr_name, gr->gr_gid));
+        }
+        endgrent();
+    } else {
+        int n = getgroups(0, NULL);
+        gid_t *gids = g_new(gid_t, n + 1);
+        n = getgroups(n, gids);
+        gids[n < 0 ? 0 : n] = getegid();
+        for (int i = 0; i <= MAX(n, 0); i++) {
+            guint32 g = gids[i];
+            gboolean seen = FALSE;
+            for (guint j = 0; j < values->len; j++)
+                seen = seen || g_array_index(values, guint32, j) == g;
+            if (seen)
+                continue;
+            struct group *gr = getgrgid(g);
+            g_array_append_val(values, g);
+            g_ptr_array_add(labels, id_label(gr ? gr->gr_name : NULL, g));
+        }
+        g_free(gids);
+    }
+    struct group *gr = getgrgid(gid);
+    current_first(values, labels, gid, id_label(gr ? gr->gr_name : NULL, gid));
+    AttrEdit *ae = detail_attr_row(tab, row, "Group", ATTR_GID, file, labels, values, 0);
+    g_ptr_array_unref(labels);
+    g_array_unref(values);
+    return ae;
+}
+
+/* ---------------- the form for a new file or folder ---------------- */
+
+static guint32 default_perm(gboolean dir)
+{
+    mode_t mask = umask(0);
+    umask(mask);
+    return (dir ? 0777 : 0666) & ~mask;
+}
+
+static void on_create_type(GtkDropDown *d, GParamSpec *pspec, SfTab *tab);
+
+/* Fill the pane with the form: name in the title, the facts below. */
+static void create_fill(SfTab *tab)
+{
+    GtkWidget *child;
+    while ((child = gtk_widget_get_first_child(tab->detail_grid)))
+        gtk_box_remove(GTK_BOX(tab->detail_grid), child);
+    int row = 0;
+    const char *types[] = { "Folder", "File", NULL };
+    GtkWidget *type = gtk_drop_down_new_from_strings(types);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(type), tab->create_dir ? 0 : 1);
+    gtk_widget_set_focusable(type, FALSE);
+    gtk_widget_set_halign(type, GTK_ALIGN_START);
+    gtk_widget_add_css_class(type, "sf-app");
+    g_signal_connect(type, "notify::selected", G_CALLBACK(on_create_type), tab);
+    detail_row_widget(tab->detail_grid, &row, "Type", type);
+    char *where = display_path(tab_dir(tab));
+    detail_row(tab->detail_grid, &row, "Location", where);
+    g_free(where);
+    tab->create_attrs[ATTR_MODE] = detail_perm_row(tab, &row, NULL, default_perm(tab->create_dir),
+                                                   tab->create_dir);
+    if (geteuid() == 0) {
+        tab->create_attrs[ATTR_UID] = detail_owner_row(tab, &row, NULL, geteuid());
+    } else {
+        tab->create_attrs[ATTR_UID] = NULL;
+        char *me = id_label(g_get_user_name(), geteuid());
+        detail_row(tab->detail_grid, &row, "Owner", me);
+        g_free(me);
+    }
+    tab->create_attrs[ATTR_GID] = detail_group_row(tab, &row, NULL, getegid());
+    details_reflow(tab);
+
+    GIcon *gicon = g_content_type_get_icon(tab->create_dir ? "inode/directory" : "text/plain");
+    GtkWidget *image = gtk_image_new_from_gicon(gicon);  /* as the list shows them */
+    g_object_unref(gicon);
+    gtk_image_set_pixel_size(GTK_IMAGE(image), 96);
+    g_object_set_data(G_OBJECT(tab->preview), "sf-caption", NULL);
+    preview_set(tab, preview_frame_new(image));
+}
+
+static void on_create_type(GtkDropDown *d, GParamSpec *pspec, SfTab *tab)
+{
+    (void)pspec;
+    gboolean dir = gtk_drop_down_get_selected(d) == 0;
+    if (dir == tab->create_dir)
+        return;
+    /* a name still at its default follows the type */
+    const char *name = gtk_editable_get_text(GTK_EDITABLE(tab->name_entry));
+    if (g_str_equal(name, tab->create_dir ? "New folder" : "New file"))
+        gtk_editable_set_text(GTK_EDITABLE(tab->name_entry), dir ? "New folder" : "New file");
+    tab->create_dir = dir;
+    create_fill(tab);
+    gtk_widget_grab_focus(tab->name_entry);  /* Enter saves again */
+}
+
+static void name_buttons_for_create(SfTab *tab, gboolean create)
+{
+    gtk_widget_set_visible(g_object_get_data(G_OBJECT(tab->name_entry), "sf-check"), !create);
+    gtk_widget_set_visible(g_object_get_data(G_OBJECT(tab->name_entry), "sf-save"), create);
+}
+
+static void create_start(SfTab *tab)
+{
+    if (!tab_live(tab) || !tab->root)
+        return;
+    if (tab->creating) {
+        gtk_widget_grab_focus(tab->name_entry);
+        return;
+    }
+    if (name_editing(tab))
+        name_edit_end(tab);
+    gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(tab->selection));
+    if (tab->detail_cancel)
+        g_cancellable_cancel(tab->detail_cancel);  /* the folder's details */
+    details_clear_apps(tab);
+    name_set_target(tab, NULL);
+    tab->creating = TRUE;
+    tab->create_busy = FALSE;
+    tab->create_dir = TRUE;
+    gtk_widget_add_css_class(tab->new_row, "sf-active");
+    name_buttons_for_create(tab, TRUE);
+    gtk_editable_set_text(GTK_EDITABLE(tab->name_entry), "New folder");
+    gtk_stack_set_visible_child_name(GTK_STACK(tab->name_stack), "edit");
+    create_fill(tab);
+    gtk_widget_grab_focus(tab->name_entry);
+    gtk_editable_select_region(GTK_EDITABLE(tab->name_entry), 0, -1);
+}
+
+static void create_end(SfTab *tab)
+{
+    if (!tab->creating)
+        return;
+    tab->creating = FALSE;
+    tab->create_busy = FALSE;
+    for (int i = 0; i < 3; i++)
+        tab->create_attrs[i] = NULL;
+    gtk_widget_remove_css_class(tab->new_row, "sf-active");
+    name_edit_end(tab);
+    name_buttons_for_create(tab, FALSE);
+    details_update(tab);  /* back to what is selected, or the folder */
+}
+
+typedef struct {
+    SfTab     *tab;
+    GFile     *file;
+    GFileInfo *attrs;  /* what the form set apart from the defaults; NULL if nothing */
+} CreateJob;
+
+static void create_job_done(CreateJob *cj, const char *error)
+{
+    SfTab *tab = cj->tab;
+    if (tab_live(tab) && tab->creating) {
+        if (error) {
+            tab->create_busy = FALSE;
+            gtk_widget_set_sensitive(tab->name_entry, TRUE);
+            gtk_widget_grab_focus(tab->name_entry);
+            name_edit_error(tab, error);
+        } else {
+            create_end(tab);
+            list_select_soon(tab, cj->file);
+        }
+    }
+    g_clear_object(&cj->file);
+    g_clear_object(&cj->attrs);
+    tab_unref(tab);
+    g_free(cj);
+}
+
+static void on_create_attrs(GObject *source, GAsyncResult *res, gpointer data)
+{
+    CreateJob *cj = data;
+    GError *e = NULL;
+    GFileInfo *info = NULL;
+    /* the item exists either way: an error here is only reported */
+    if (!g_file_set_attributes_finish(G_FILE(source), res, &info, &e) && tab_live(cj->tab))
+        hint_show(cj->tab->win, cj->tab->detail_grid, e->message);
+    g_clear_error(&e);
+    g_clear_object(&info);
+    create_job_done(cj, NULL);
+}
+
+static void create_made(CreateJob *cj, GError *e)
+{
+    if (e) {
+        create_job_done(cj, e->message);
+        return;
+    }
+    if (cj->attrs)
+        g_file_set_attributes_async(cj->file, cj->attrs, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
+                                    G_PRIORITY_DEFAULT, NULL, on_create_attrs, cj);
+    else
+        create_job_done(cj, NULL);
+}
+
+static void on_create_dir(GObject *source, GAsyncResult *res, gpointer data)
+{
+    GError *e = NULL;
+    g_file_make_directory_finish(G_FILE(source), res, &e);
+    create_made(data, e);
+    g_clear_error(&e);
+}
+
+static void on_create_file(GObject *source, GAsyncResult *res, gpointer data)
+{
+    GError *e = NULL;
+    GFileOutputStream *out = g_file_create_finish(G_FILE(source), res, &e);
+    if (out) {
+        g_output_stream_close(G_OUTPUT_STREAM(out), NULL, NULL);
+        g_object_unref(out);
+    }
+    create_made(data, e);
+    g_clear_error(&e);
+}
+
+static void create_confirm(SfTab *tab)
+{
+    if (tab->create_busy)
+        return;
+    char *name = g_strstrip(g_strdup(gtk_editable_get_text(GTK_EDITABLE(tab->name_entry))));
+    GError *e = NULL;
+    GFile *file = NULL;
+    if (!*name)
+        name_edit_error(tab, "Enter a name.");
+    else if (strchr(name, '/'))
+        name_edit_error(tab, "Names can't contain “/”.");
+    else if (g_str_equal(name, ".") || g_str_equal(name, ".."))
+        name_edit_error(tab, "“.” and “..” are reserved names.");
+    else if (!(file = g_file_get_child_for_display_name(tab_dir(tab), name, &e)))
+        name_edit_error(tab, e->message);
+    g_clear_error(&e);
+    g_free(name);
+    if (!file)
+        return;
+
+    CreateJob *cj = g_new0(CreateJob, 1);
+    cj->tab = tab_ref(tab);
+    cj->file = file;
+    /* only what differs from what the item gets anyway */
+    guint32 want[3] = { default_perm(tab->create_dir), geteuid(), getegid() };
+    for (int k = 0; k < 3; k++) {
+        guint32 v;
+        if (k == ATTR_MODE) {
+            PermEdit *pe = tab->create_attrs[k];
+            if (!pe)
+                continue;
+            v = pe->mode;
+        } else {
+            AttrEdit *ae = tab->create_attrs[k];
+            if (!ae)
+                continue;
+            v = attr_value(ae);
+        }
+        if (v == want[k])
+            continue;
+        if (!cj->attrs)
+            cj->attrs = g_file_info_new();
+        g_file_info_set_attribute_uint32(cj->attrs, attr_names[k], v);
+    }
+    tab->create_busy = TRUE;
+    gtk_widget_set_sensitive(tab->name_entry, FALSE);
+    if (tab->create_dir)
+        g_file_make_directory_async(file, G_PRIORITY_DEFAULT, NULL, on_create_dir, cj);
+    else
+        g_file_create_async(file, G_FILE_CREATE_NONE, G_PRIORITY_DEFAULT, NULL, on_create_file, cj);
+}
+
+static void on_new_row_pressed(GtkGestureClick *g, int n, double x, double y, SfTab *tab)
+{
+    (void)g; (void)n; (void)x; (void)y;
+    create_start(tab);
+}
+
+static void detail_date(GtkWidget *grid, int *row, const char *key, GFileInfo *info,
                         const char *attr, GDateTime *(*get)(GFileInfo *))
 {
     if (!g_file_info_has_attribute(info, attr))
@@ -3964,10 +5221,11 @@ static void detail_date(GtkGrid *grid, int *row, const char *key, GFileInfo *inf
 
 static void details_fill(SfTab *tab, GFile *file, GFileInfo *info)
 {
-    GtkGrid *grid = GTK_GRID(tab->detail_grid);
+    GtkWidget *grid = tab->detail_grid;
     GtkWidget *child;
+    details_clear_apps(tab);
     while ((child = gtk_widget_get_first_child(tab->detail_grid)))
-        gtk_grid_remove(grid, child);
+        gtk_box_remove(GTK_BOX(grid), child);
     int row = 0;
 
     const char *ct = g_file_info_get_content_type(info);
@@ -3976,6 +5234,7 @@ static void details_fill(SfTab *tab, GFile *file, GFileInfo *info)
     gboolean is_link = g_file_info_get_is_symlink(info);
 
     gtk_label_set_text(GTK_LABEL(tab->detail_name), g_file_info_get_display_name(info));
+    name_set_target(tab, selected_count(tab) == 1 ? file : NULL);
 
     /* preview: an icon at once, then whatever the worker thread finds */
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -4007,6 +5266,7 @@ static void details_fill(SfTab *tab, GFile *file, GFileInfo *info)
         PreviewJob *job = g_new0(PreviewJob, 1);
         job->content_type = g_strdup(ct);
         job->is_dir = is_dir;
+        job->hidden = show_hidden;
         job->size = g_file_info_get_size(info);
         job->hex_cols = details_width >= 560 ? 16 : 8;
         const char *thumb = NULL;
@@ -4023,6 +5283,8 @@ static void details_fill(SfTab *tab, GFile *file, GFileInfo *info)
 
     /* facts */
     detail_row(grid, &row, "Type", is_dir ? "Folder" : type_description(ct));
+    if (!is_dir && ct)
+        details_add_apps(tab, &row, file, ct);
     if (!is_dir && ftype == G_FILE_TYPE_REGULAR) {
         goffset size = g_file_info_get_size(info);
         char *human = g_format_size(size);
@@ -4048,17 +5310,33 @@ static void details_fill(SfTab *tab, GFile *file, GFileInfo *info)
                 g_file_info_get_access_date_time);
     detail_date(grid, &row, "Created", info, G_FILE_ATTRIBUTE_TIME_CREATED,
                 g_file_info_get_creation_date_time);
+    /* who may change them: the owner, or root; links keep their target's */
+    gboolean unix_ids = g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_UNIX_UID) &&
+                        g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_UNIX_GID);
+    guint32 uid = unix_ids ? g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_UID) : 0;
+    guint32 gid = unix_ids ? g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_GID) : 0;
+    gboolean editable = unix_ids && !is_link && g_file_is_native(file) &&
+                        (geteuid() == 0 || uid == geteuid());
     if (g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_UNIX_MODE)) {
-        char *s = format_mode(g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_MODE));
-        detail_row(grid, &row, "Permissions", s);
-        g_free(s);
+        guint32 mode = g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_MODE);
+        if (editable && (ftype == G_FILE_TYPE_REGULAR || is_dir)) {
+            detail_perm_row(tab, &row, file, mode, is_dir);
+        } else {
+            char *s = format_mode(mode);
+            detail_row(grid, &row, "Permissions", s);
+            g_free(s);
+        }
     }
-    if (g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_OWNER_USER))
-        detail_row(grid, &row, "Owner",
-                   g_file_info_get_attribute_string(info, G_FILE_ATTRIBUTE_OWNER_USER));
-    if (g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_OWNER_GROUP))
-        detail_row(grid, &row, "Group",
-                   g_file_info_get_attribute_string(info, G_FILE_ATTRIBUTE_OWNER_GROUP));
+    if (editable && geteuid() == 0)
+        detail_owner_row(tab, &row, file, uid);
+    else if (g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_OWNER_USER))
+        detail_id_row(grid, &row, "Owner", info, G_FILE_ATTRIBUTE_OWNER_USER,
+                      G_FILE_ATTRIBUTE_UNIX_UID);
+    if (editable)
+        detail_group_row(tab, &row, file, gid);
+    else if (g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_OWNER_GROUP))
+        detail_id_row(grid, &row, "Group", info, G_FILE_ATTRIBUTE_OWNER_GROUP,
+                      G_FILE_ATTRIBUTE_UNIX_GID);
     if (g_file_info_has_attribute(info, G_FILE_ATTRIBUTE_ACCESS_CAN_WRITE) &&
         !g_file_info_get_attribute_boolean(info, G_FILE_ATTRIBUTE_ACCESS_CAN_WRITE))
         detail_row(grid, &row, "Access", "Read only");
@@ -4077,6 +5355,8 @@ static void on_detail_info(GObject *source, GAsyncResult *res, gpointer data)
             char *name = file_display_name(G_FILE(source));
             gtk_label_set_text(GTK_LABEL(tab->detail_name), name);
             g_free(name);
+            name_set_target(tab, NULL);
+            details_clear_apps(tab);
             preview_set(tab, NULL);
         }
     }
@@ -4089,8 +5369,9 @@ static void on_detail_info(GObject *source, GAsyncResult *res, gpointer data)
 static void details_fill_many(SfTab *tab, GPtrArray *infos)
 {
     GtkWidget *child;
+    details_clear_apps(tab);
     while ((child = gtk_widget_get_first_child(tab->detail_grid)))
-        gtk_grid_remove(GTK_GRID(tab->detail_grid), child);
+        gtk_box_remove(GTK_BOX(tab->detail_grid), child);
     int row = 0, dirs = 0, files = 0;
     goffset size = 0;
     for (guint i = 0; i < infos->len; i++) {
@@ -4104,16 +5385,17 @@ static void details_fill_many(SfTab *tab, GPtrArray *infos)
     }
     char *title = g_strdup_printf("%u items selected", infos->len);
     gtk_label_set_text(GTK_LABEL(tab->detail_name), title);
+    name_set_target(tab, NULL);
     g_free(title);
     char *s = g_strdup_printf("%d", dirs);
-    detail_row(GTK_GRID(tab->detail_grid), &row, "Folders", dirs ? s : NULL);
+    detail_row(tab->detail_grid, &row, "Folders", dirs ? s : NULL);
     g_free(s);
     s = g_strdup_printf("%d", files);
-    detail_row(GTK_GRID(tab->detail_grid), &row, "Files", files ? s : NULL);
+    detail_row(tab->detail_grid, &row, "Files", files ? s : NULL);
     g_free(s);
     if (files) {
         s = g_format_size(size);
-        detail_row(GTK_GRID(tab->detail_grid), &row, "Size of files", s);
+        detail_row(tab->detail_grid, &row, "Size of files", s);
         g_free(s);
     }
     GtkWidget *icon = icon_new("edit-select-all-symbolic", 64);
@@ -4124,6 +5406,13 @@ static void details_fill_many(SfTab *tab, GPtrArray *infos)
 /* Details of the selected file, or of the folder itself when none is. */
 static void details_update(SfTab *tab)
 {
+    if (delete_confirming(tab))
+        delete_confirm_end(tab);  /* it asked about another selection */
+    if (tab->creating) {
+        if (selected_count(tab) == 0)
+            return;  /* the form stays */
+        create_end(tab);  /* something was selected instead */
+    }
     if (tab->detail_cancel) {
         g_cancellable_cancel(tab->detail_cancel);
         g_object_unref(tab->detail_cancel);
@@ -4186,18 +5475,142 @@ static GtkWidget *details_new(SfTab *tab)
     gtk_label_set_max_width_chars(GTK_LABEL(tab->detail_name), 24);
     gtk_widget_add_css_class(tab->detail_name, "sf-name");
 
-    tab->detail_grid = gtk_grid_new();
-    gtk_grid_set_column_spacing(GTK_GRID(tab->detail_grid), 10);
-    gtk_grid_set_row_spacing(GTK_GRID(tab->detail_grid), 5);
+    /* the name with a pen after it; the pen swaps it for a field, ✓ and ✗ */
+    tab->name_pen = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(tab->name_pen), glyph_new(GLYPH_PEN));
+    gtk_widget_add_css_class(tab->name_pen, "sf-name-button");
+    gtk_widget_set_focusable(tab->name_pen, FALSE);
+    gtk_widget_set_valign(tab->name_pen, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(tab->name_pen, FALSE);
+    g_signal_connect(tab->name_pen, "clicked", G_CALLBACK(on_name_pen), tab);
+    hint_attach(tab->win, tab->name_pen, "Rename");
+    GtkWidget *copy = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(copy), glyph_new(GLYPH_COPY));
+    gtk_widget_add_css_class(copy, "sf-name-button");
+    gtk_widget_set_focusable(copy, FALSE);
+    gtk_widget_set_valign(copy, GTK_ALIGN_CENTER);
+    g_signal_connect(copy, "clicked", G_CALLBACK(on_copy_location), tab);
+    hint_attach(tab->win, copy, "Copy location");
+    /* with the name: hidden along with it while renaming */
+    GtkWidget *view = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_halign(view, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(view), tab->detail_name);
+    gtk_box_append(GTK_BOX(view), tab->name_pen);
+    gtk_box_append(GTK_BOX(view), copy);
 
-    GtkWidget *facts = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    tab->name_entry = gtk_entry_new();
+    gtk_widget_add_css_class(tab->name_entry, "sf-name-edit");
+    gtk_widget_set_hexpand(tab->name_entry, TRUE);
+    g_signal_connect(tab->name_entry, "activate", G_CALLBACK(on_name_activate), tab);
+    g_signal_connect(tab->name_entry, "changed", G_CALLBACK(on_name_changed), tab);
+    GtkEventController *keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_name_key), tab);
+    gtk_widget_add_controller(tab->name_entry, keys);
+    GtkEventController *focus = gtk_event_controller_focus_new();
+    g_signal_connect(focus, "leave", G_CALLBACK(on_name_focus_leave), tab);
+    gtk_widget_add_controller(tab->name_entry, focus);
+    GtkWidget *check = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(check), glyph_new(GLYPH_CHECK));
+    gtk_widget_add_css_class(check, "sf-name-button");
+    gtk_widget_set_focusable(check, FALSE);
+    gtk_widget_set_valign(check, GTK_ALIGN_CENTER);
+    g_signal_connect(check, "clicked", G_CALLBACK(on_name_check), tab);
+    hint_attach(tab->win, check, "Rename (Enter)");
+    GtkWidget *cross = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(cross), glyph_new(GLYPH_CLOSE));
+    gtk_widget_add_css_class(cross, "sf-name-button");
+    gtk_widget_set_focusable(cross, FALSE);
+    gtk_widget_set_valign(cross, GTK_ALIGN_CENTER);
+    g_signal_connect(cross, "clicked", G_CALLBACK(on_name_cross), tab);
+    hint_attach(tab->win, cross, "Cancel (Escape)");
+    /* making a new item, save takes the check's place */
+    GtkWidget *save = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(save), glyph_new(GLYPH_SAVE));
+    gtk_widget_add_css_class(save, "sf-name-button");
+    gtk_widget_set_focusable(save, FALSE);
+    gtk_widget_set_valign(save, GTK_ALIGN_CENTER);
+    gtk_widget_set_visible(save, FALSE);
+    g_signal_connect(save, "clicked", G_CALLBACK(on_name_check), tab);
+    hint_attach(tab->win, save, "Save (Enter)");
+    g_object_set_data(G_OBJECT(tab->name_entry), "sf-check", check);
+    g_object_set_data(G_OBJECT(tab->name_entry), "sf-save", save);
+    GtkWidget *edit = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_append(GTK_BOX(edit), tab->name_entry);
+    gtk_box_append(GTK_BOX(edit), check);
+    gtk_box_append(GTK_BOX(edit), save);
+    gtk_box_append(GTK_BOX(edit), cross);
+
+    tab->name_stack = gtk_stack_new();
+    gtk_stack_set_hhomogeneous(GTK_STACK(tab->name_stack), FALSE);
+    gtk_stack_set_vhomogeneous(GTK_STACK(tab->name_stack), FALSE);
+    gtk_stack_add_named(GTK_STACK(tab->name_stack), view, "view");
+    gtk_stack_add_named(GTK_STACK(tab->name_stack), edit, "edit");
+
+    tab->detail_grid = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_layout_manager(tab->detail_grid,
+        gtk_custom_layout_new(NULL, facts_measure, facts_allocate));
+
+    GtkWidget *facts = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
     gtk_widget_add_css_class(facts, "sf-details-box");
-    gtk_box_append(GTK_BOX(facts), tab->detail_name);
+    gtk_box_append(GTK_BOX(facts), tab->name_stack);
     gtk_box_append(GTK_BOX(facts), tab->detail_grid);
 
     tab->preview = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_vexpand(tab->preview, TRUE);
     gtk_widget_add_css_class(tab->preview, "sf-preview");
+
+    /* above the preview: Open, Image/Text/Hex, Delete */
+    tab->views_slot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    tab->open_button = gtk_button_new_with_label("Open");
+    gtk_widget_set_focusable(tab->open_button, FALSE);
+    gtk_widget_add_css_class(tab->open_button, "sf-open");
+    g_signal_connect(tab->open_button, "clicked", G_CALLBACK(on_open_clicked), tab);
+    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(bar, GTK_ALIGN_CENTER);
+    tab->delete_button = gtk_button_new_with_label("Delete");
+    gtk_widget_set_focusable(tab->delete_button, FALSE);
+    gtk_widget_add_css_class(tab->delete_button, "sf-delete");
+    g_signal_connect(tab->delete_button, "clicked", G_CALLBACK(on_delete_clicked), tab);
+    gtk_box_append(GTK_BOX(bar), tab->open_button);
+    gtk_box_append(GTK_BOX(bar), tab->views_slot);
+    gtk_box_append(GTK_BOX(bar), tab->delete_button);
+
+    /* in its place while a delete waits to be confirmed */
+    GtkWidget *question = gtk_label_new("Confirm delete, can't be undone.");
+    gtk_widget_add_css_class(question, "sf-confirm");
+    GtkWidget *yes = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(yes), glyph_new(GLYPH_CHECK));
+    gtk_widget_add_css_class(yes, "sf-name-button");
+    gtk_widget_set_focusable(yes, FALSE);
+    gtk_widget_set_valign(yes, GTK_ALIGN_CENTER);
+    g_signal_connect(yes, "clicked", G_CALLBACK(on_delete_yes), tab);
+    hint_attach(tab->win, yes, "Delete (Enter)");
+    GtkWidget *no = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(no), glyph_new(GLYPH_CLOSE));
+    gtk_widget_add_css_class(no, "sf-name-button");
+    gtk_widget_set_focusable(no, FALSE);
+    gtk_widget_set_valign(no, GTK_ALIGN_CENTER);
+    g_signal_connect(no, "clicked", G_CALLBACK(on_delete_no), tab);
+    hint_attach(tab->win, no, "Cancel (Escape)");
+    GtkWidget *confirm = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_halign(confirm, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(confirm), question);
+    gtk_box_append(GTK_BOX(confirm), yes);
+    gtk_box_append(GTK_BOX(confirm), no);
+
+    tab->bar_stack = gtk_stack_new();
+    gtk_stack_set_hhomogeneous(GTK_STACK(tab->bar_stack), FALSE);
+    gtk_stack_set_vhomogeneous(GTK_STACK(tab->bar_stack), TRUE);  /* the preview stays put */
+    gtk_stack_set_transition_type(GTK_STACK(tab->bar_stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+    gtk_stack_set_transition_duration(GTK_STACK(tab->bar_stack), 120);
+    gtk_widget_add_css_class(tab->bar_stack, "sf-views-bar");
+    gtk_stack_add_named(GTK_STACK(tab->bar_stack), bar, "buttons");
+    gtk_stack_add_named(GTK_STACK(tab->bar_stack), confirm, "confirm");
+    gtk_widget_set_visible(tab->bar_stack, FALSE);
+    tab->preview_body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_vexpand(tab->preview_body, TRUE);
+    gtk_box_append(GTK_BOX(tab->preview), tab->bar_stack);
+    gtk_box_append(GTK_BOX(tab->preview), tab->preview_body);
 
     /* in a scroller: wrapping labels would otherwise ask for a huge minimum
      * height, and a long list of facts still fits */
@@ -4255,6 +5668,8 @@ static void tab_refresh(SfTab *tab, GFile *select)
         return;
     bars_sync(tab);
     g_set_object(&tab->pending_select, select);
+    tab->pending_wait = FALSE;  /* the folder is loading: it is there or not */
+    g_clear_pointer(&tab->sel_files, g_ptr_array_unref);  /* another folder's */
     GFile *dir = tab_dir(tab);
     if (!files_equal(gtk_directory_list_get_file(tab->dirlist), dir)) {
         gtk_directory_list_set_file(tab->dirlist, dir);
@@ -4348,7 +5763,6 @@ static void actions_update(SfWindow *st)
         g_ptr_array_unref(infos);
     }
     action_enable(st, "open", n > 0);
-    action_enable(st, "open-with", n == 1 && !all_dirs);
     action_enable(st, "open-tab", n > 0 && all_dirs);
     action_enable(st, "cut", n > 0);
     action_enable(st, "copy", n > 0);
@@ -4373,8 +5787,7 @@ static void on_action(GSimpleAction *action, GVariant *param, SfWindow *st)
     if (!tab || !tab->root)
         return;
 
-    if (g_str_equal(name, "open") || g_str_equal(name, "open-with") ||
-        g_str_equal(name, "open-tab")) {
+    if (g_str_equal(name, "open") || g_str_equal(name, "open-tab")) {
         GPtrArray *infos = selected_infos(tab);
         SfTab *first = NULL, *after = NULL;
         for (guint i = 0; i < infos->len; i++) {
@@ -4383,7 +5796,7 @@ static void on_action(GSimpleAction *action, GVariant *param, SfWindow *st)
             if (!f)
                 continue;
             if (!info_is_dir(info)) {
-                launch_file(st, f, g_str_equal(name, "open-with"));
+                launch_file(st, f);
             } else if (infos->len == 1 && g_str_equal(name, "open")) {
                 tab_open_folder(tab, f);
             } else {
@@ -4405,21 +5818,16 @@ static void on_action(GSimpleAction *action, GVariant *param, SfWindow *st)
     } else if (g_str_equal(name, "paste")) {
         paste_into(tab, tab_dir(tab));
     } else if (g_str_equal(name, "rename")) {
+        /* in place, as the pen after the name does */
         GPtrArray *infos = selected_infos(tab);
-        if (infos->len == 1) {
-            GFileInfo *info = g_ptr_array_index(infos, 0);
-            name_dialog(tab, TRUE, info_file(info), g_file_info_get_display_name(info),
-                        info_is_dir(info));
-        }
+        if (infos->len == 1 && tab->rename_file &&
+            files_equal(tab->rename_file, info_file(g_ptr_array_index(infos, 0))))
+            on_name_pen(NULL, tab);
         g_ptr_array_unref(infos);
     } else if (g_str_equal(name, "delete")) {
-        GPtrArray *files = selected_files(tab);
-        if (files->len)
-            ask_delete(st, files);
-        else
-            g_ptr_array_unref(files);
+        delete_confirm_start(tab);
     } else if (g_str_equal(name, "new-folder")) {
-        name_dialog(tab, FALSE, tab_dir(tab), "New folder", TRUE);
+        create_start(tab);
     } else if (g_str_equal(name, "copy-path")) {
         GPtrArray *files = selected_files(tab);
         if (!files->len)
@@ -4484,7 +5892,7 @@ static void on_hidden_change(GSimpleAction *a, GVariant *value, SfWindow *st)
 static void actions_new(SfWindow *st)
 {
     static const char *plain[] = {
-        "open", "open-with", "open-tab", "cut", "copy", "paste", "rename",
+        "open", "open-tab", "cut", "copy", "paste", "rename",
         "delete", "new-folder", "copy-path",
     };
     st->actions = g_simple_action_group_new();
@@ -4827,6 +6235,15 @@ static SfTab *tab_new(SfWindow *st, TabKind kind, GFile *root, const char *name,
     gtk_box_append(GTK_BOX(browse), tab->bars_box);
     gtk_box_append(GTK_BOX(browse), file_list_new(tab));
     gtk_box_append(GTK_BOX(browse), details_new(tab));
+    GtkGesture *away = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(away), 0);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(away), GTK_PHASE_CAPTURE);
+    g_signal_connect(away, "pressed", G_CALLBACK(on_page_press), tab);
+    gtk_widget_add_controller(browse, GTK_EVENT_CONTROLLER(away));
+    GtkEventController *keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_page_key), tab);
+    gtk_widget_add_controller(browse, keys);
     tab->menu = gtk_popover_menu_new_from_model(NULL);
     gtk_popover_set_has_arrow(GTK_POPOVER(tab->menu), FALSE);
     gtk_widget_set_halign(tab->menu, GTK_ALIGN_START);
@@ -5130,6 +6547,7 @@ static void on_row_selected(GtkListBox *list, GtkListBoxRow *row, SfWindow *st)
     st->current = tab;
     gtk_list_box_unselect_all(list == st->list ? st->parked : st->list);
     gtk_stack_set_visible_child(st->stack, tab->page);
+    tab_realign_bars(tab);
     if (st->editing)
         path_edit_end(st);
     update_title(st);
@@ -5350,15 +6768,6 @@ SHORTCUT(sc_goto_tab)
     return TRUE;
 }
 
-SHORTCUT(sc_new_window)
-{
-    UNUSED;
-    SfWindow *nw = window_new(((SfWindow *)data)->app);
-    add_default_tabs(nw);
-    select_tab(tab_at(nw, 0));
-    gtk_window_present(nw->window);
-    return TRUE;
-}
 
 SHORTCUT(sc_fullscreen)
 {
@@ -5368,15 +6777,6 @@ SHORTCUT(sc_fullscreen)
         gtk_window_unfullscreen(st->window);
     else
         gtk_window_fullscreen(st->window);
-    return TRUE;
-}
-
-SHORTCUT(sc_toggle_sidebar)
-{
-    UNUSED;
-    SfWindow *st = data;
-    gboolean show = !gtk_widget_get_visible(st->sidebar);
-    gtk_widget_set_visible(st->sidebar, show);
     return TRUE;
 }
 
@@ -5406,7 +6806,6 @@ static void install_shortcuts(SfWindow *st)
 
     add_shortcut(sc, "<Control>t",                sc_new_tab, st, NULL);
     add_shortcut(sc, "<Control>w",                sc_close_tab, st, NULL);
-    add_shortcut(sc, "<Control>n",                sc_new_window, st, NULL);
     add_shortcut(sc, "<Control>Page_Down",        sc_next_tab, st, NULL);
     add_shortcut(sc, "<Control>Page_Up",          sc_prev_tab, st, NULL);
     add_shortcut(sc, "<Control><Shift>Page_Down", sc_move_down, st, NULL);
@@ -5415,13 +6814,12 @@ static void install_shortcuts(SfWindow *st)
     add_shortcut(sc, "<Alt>Up",                   sc_up, st, NULL);
     add_shortcut(sc, "<Control>l",                sc_location, st, NULL);
     add_shortcut(sc, "<Control>h",                sc_hidden, st, NULL);
-    add_shortcut(sc, "<Control><Shift>b",         sc_toggle_sidebar, st, NULL);
     add_shortcut(sc, "F11",                       sc_fullscreen, st, NULL);
     static const char *file_keys[][2] = {
         { "<Control>c", "copy" }, { "<Control>x", "cut" }, { "<Control>v", "paste" },
         { "F2", "rename" }, { "Delete", "delete" }, { "KP_Delete", "delete" },
         { "<Shift>Delete", "delete" }, { "<Shift>KP_Delete", "delete" },
-        { "<Control><Shift>n", "new-folder" },
+        { "<Control>n", "new-folder" }, { "<Control><Shift>n", "new-folder" },
     };
     for (gsize i = 0; i < G_N_ELEMENTS(file_keys); i++)
         add_shortcut(sc, file_keys[i][0], sc_action, st, g_variant_new_string(file_keys[i][1]));
@@ -5447,7 +6845,6 @@ static void install_shortcuts(SfWindow *st)
  * Buttons are drawn like stackterm's: 1.5px strokes in the text colour.
  */
 
-typedef enum { GLYPH_MINIMIZE, GLYPH_MAXIMIZE, GLYPH_CLOSE, GLYPH_UP, GLYPH_PLUS } Glyph;
 
 static void glyph_draw(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer data)
 {
@@ -5496,6 +6893,42 @@ static void glyph_draw(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer
         cairo_line_to(cr, x + s - 0.75, y + s / 2);
         cairo_move_to(cr, x + s / 2, y + 0.75);
         cairo_line_to(cr, x + s / 2, y + s - 0.75);
+        break;
+    case GLYPH_PEN:  /* a pencil leaning right: its body, then the tip */
+        cairo_move_to(cr, x + s - 2.5, y + 0.75);
+        cairo_line_to(cr, x + s - 0.75, y + 2.5);
+        cairo_line_to(cr, x + 2.5, y + s - 0.75);
+        cairo_line_to(cr, x + 0.75, y + s - 0.75);
+        cairo_line_to(cr, x + 0.75, y + s - 2.5);
+        cairo_close_path(cr);
+        cairo_move_to(cr, x + s - 4, y + 2.25);
+        cairo_line_to(cr, x + s - 2.25, y + 4);
+        break;
+    case GLYPH_COPY:  /* two sheets, the front one over the back one's corner */
+        cairo_move_to(cr, x + 2.75, y + 2.75);
+        cairo_line_to(cr, x + 2.75, y + 0.75);
+        cairo_line_to(cr, x + s - 0.75, y + 0.75);
+        cairo_line_to(cr, x + s - 0.75, y + s - 2.75);
+        cairo_line_to(cr, x + s - 2.75, y + s - 2.75);
+        cairo_rectangle(cr, x + 0.75, y + 2.75, s - 3.5, s - 3.5);
+        break;
+    case GLYPH_SAVE:  /* a floppy: the body with a clipped corner, shutter and label */
+        cairo_move_to(cr, x + 0.75, y + 0.75);
+        cairo_line_to(cr, x + s - 2.5, y + 0.75);
+        cairo_line_to(cr, x + s - 0.75, y + 2.5);
+        cairo_line_to(cr, x + s - 0.75, y + s - 0.75);
+        cairo_line_to(cr, x + 0.75, y + s - 0.75);
+        cairo_close_path(cr);
+        cairo_move_to(cr, x + 2.75, y + 0.75);
+        cairo_line_to(cr, x + 2.75, y + 3.25);
+        cairo_line_to(cr, x + s - 3.5, y + 3.25);
+        cairo_line_to(cr, x + s - 3.5, y + 0.75);
+        cairo_rectangle(cr, x + 2.75, y + s - 3.75, s - 5.5, 3);
+        break;
+    case GLYPH_CHECK:
+        cairo_move_to(cr, x + 0.75, y + s * 0.55);
+        cairo_line_to(cr, x + s * 0.38, y + s - 1.25);
+        cairo_line_to(cr, x + s - 0.75, y + 1.25);
         break;
     }
     cairo_stroke(cr);
@@ -5730,13 +7163,12 @@ static const char *css =
      * as a hairline along the edges of the details pane */
     ".sf-content { border-radius: 8px; }"
     ".sf-empty-page { background: #000000; }"
-    /* rounded all round: on the left it stacks on the last folder bar */
-    ".sf-list-frame { border-radius: 8px; }"
+    /* rounded all round: on the left it stacks on the last folder bar; its
+     * bottom lines up with the preview's (.sf-preview's bottom padding) */
+    ".sf-list-frame { border-radius: 8px; margin-bottom: 12px; }"
+    ".sf-bars { margin-bottom: 12px; }"
     "window.maximized .sf-content, window.tiled .sf-content { border-radius: 8px 0 0 0; }"
     "window.fullscreen .sf-content { border-radius: 0; }"
-    /* against the screen's edge the list's bottom corners are square */
-    "window.maximized .sf-list-frame, window.fullscreen .sf-list-frame, window.tiled .sf-list-frame,"
-    "window.tiled-bottom .sf-list-frame { border-radius: 8px 8px 0 0; }"
     /* title bar */
     ".sf-titlebar { background: " FRAME_COLOR "; min-height: 29px; }"
     ".sf-appname { font-family: Sans; font-size: 9pt; color: #a8a8a6; }"
@@ -5765,8 +7197,6 @@ static const char *css =
      */
     ".sf-bar { background: #141414; border-radius: 8px 0 0 8px; box-shadow: 8px 0 #141414; }"
     ".sf-bar.sf-bar-mid { background: #0e0e0e; box-shadow: 8px 0 #0e0e0e; }"
-    "window.maximized .sf-bar, window.fullscreen .sf-bar, window.tiled .sf-bar,"
-    "window.tiled-bottom .sf-bar { border-radius: 8px 0 0 0; }"
     ".sf-bar list { background: transparent; padding: 4px 0; }"
     ".sf-bar row { padding: 3px 10px; margin: 0 4px; border-radius: 5px; color: #9a9a98;"
     "  font-size: 9.5pt; min-height: 0; }"
@@ -5785,6 +7215,11 @@ static const char *css =
     /* the same blue as the folder bars' highlight */
     ".sf-list > listview > row:selected, .sf-list > listview > row:selected:hover"
     "  { background: #2f6db0; color: #ffffff; }"
+    /* the row below the list that makes a new item: duller than the rest */
+    ".sf-new-row { padding: 12px 14px; margin-bottom: 8px; border-radius: 8px; color: #6e6e6c;"
+    "  font-size: 9.5pt; }"
+    ".sf-new-row:hover { background: #161616; color: #a8a8a6; }"
+    ".sf-new-row.sf-active, .sf-new-row.sf-active:hover { background: #2f6db0; color: #ffffff; }"
     ".sf-colgrip > box { min-width: 1px; background: transparent; }"
     ".sf-colgrip:hover > box { background: #6a6a6a; }"
     ".sf-drop { background: #2d5a8c; border-radius: 5px; }"
@@ -5800,6 +7235,9 @@ static const char *css =
     ".sf-details-box { padding: 28px 16px 20px 16px; }"
     ".sf-preview { padding: 12px 12px 12px 12px; }"
     ".sf-preview-frame { border-radius: 12px; background: #0a0a0a; }"
+    ".sf-folder-preview { padding: 10px 6px; }"
+    ".sf-folder-entry { padding: 3px 8px; color: #c8c8c6; }"
+    ".sf-folder-more { padding: 6px 8px; color: #6e6e6c; }"
     /* space at the top and bottom that stays put while the text scrolls */
     ".sf-preview-textframe { padding: 10px 0; }"
     ".sf-preview-text, .sf-preview-text > text { font-size: 8.5pt; background: #0a0a0a; color: #cfcfcd; }"
@@ -5807,13 +7245,42 @@ static const char *css =
     ".sf-zoom-label { opacity: 0; transition: opacity 300ms; padding: 3px 10px; border-radius: 8px;"
     "  background: rgba(40, 40, 40, 0.85); color: #eeeeec; font-size: 9pt; }"
     ".sf-zoom-label.visible { opacity: 1; transition: opacity 80ms; }"
-    ".sf-views { margin-bottom: 10px; }"
+    ".sf-views-bar { margin-bottom: 10px; }"
     ".sf-views button { min-height: 0; padding: 3px 14px; font-size: 8.5pt; border: none;"
     "  box-shadow: none; background: #2e2e2e; color: #a8a8a6; }"
     ".sf-views button:hover { background: #363636; color: #eeeeec; }"
     ".sf-views button:checked { background: #464646; color: #ffffff; }"
     ".sf-views button:first-child { border-radius: 8px 0 0 8px; }"
     ".sf-views button:last-child { border-radius: 0 8px 8px 0; }"
+    /* the pen after the name, and the check and cross while renaming */
+    ".sf-name-button { min-width: 22px; min-height: 22px; padding: 0; border: none;"
+    "  box-shadow: none; background: none; border-radius: 5px; color: #8a8a88; }"
+    ".sf-name-button:hover { background: #363636; color: #ffffff; }"
+    ".sf-name-edit { font-weight: bold; font-size: 10.5pt; color: #ffffff; background: #1e1e1e;"
+    "  padding: 2px 8px; border-radius: 5px; min-height: 0; caret-color: #ffffff; }"
+    ".sf-name-edit.error { background: #5a1e22; transition: background 150ms; }"
+    ".sf-name-edit selection { background: #3d5a80; color: #ffffff; }"
+    ".sf-confirm { color: #dcdcda; font-size: 9pt; margin-right: 4px; }"
+    /* the permission buttons: one letter each, blue when on */
+    ".sf-perm-bit { min-width: 10px; min-height: 0; padding: 0 2px; border: none; box-shadow: none;"
+    "  border-radius: 3px; background: #2a2a2a; color: #6e6e6c; font-family: monospace; font-size: 8pt; }"
+    ".sf-perm-bit:hover { background: #363636; color: #eeeeec; }"
+    ".sf-perm-bit.sf-on { background: #2f6db0; color: #ffffff; }"
+    ".sf-perm-bit.sf-on:hover { background: #3a7cc2; }"
+    /* Delete: quiet until hovered, then the close button's red */
+    ".sf-delete { min-height: 0; padding: 3px 14px; font-size: 8.5pt; border: none; box-shadow: none;"
+    "  border-radius: 8px; background: #2e2e2e; color: #a8a8a6; }"
+    ".sf-delete:hover { background: #c01c28; color: #ffffff; }"
+    /* Open: the folders' blue, a pill like the view tabs */
+    ".sf-open { min-height: 0; padding: 3px 14px; font-size: 8.5pt; border: none; box-shadow: none;"
+    "  border-radius: 8px; background: #2f6db0; color: #ffffff; }"
+    ".sf-open:hover { background: #3a7cc2; }"
+    /* the Application fact: a drop-down that reads like the other values */
+    ".sf-app > button { min-height: 0; padding: 1px 6px; margin-left: -6px; border: none;"
+    "  box-shadow: none; background: none; color: #dcdcda; font-size: 9pt; }"
+    ".sf-app > button:hover, .sf-app > button:checked { background: #363636; }"
+    ".sf-app popover contents { background: #262626; }"
+    ".sf-app popover label { font-size: 9pt; color: #dcdcda; }"
     ".sf-name { font-weight: bold; font-size: 10.5pt; color: #ffffff; }"
     ".sf-key { color: #8a8a88; font-size: 9pt; }"
     ".sf-val { color: #dcdcda; font-size: 9pt; }"
@@ -5913,7 +7380,10 @@ static SfWindow *window_new(GtkApplication *app)
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
                                    GTK_POLICY_NEVER, GTK_POLICY_EXTERNAL);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), bias_box_new(column));
+    GtkWidget *placed = bias_box_new(column);
+    g_object_set_data(G_OBJECT(placed), "sf-moved", on_tabs_moved);
+    g_object_set_data(G_OBJECT(placed), "sf-moved-data", st);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), placed);
     gtk_widget_set_vexpand(scroller, TRUE);
 
     GtkWidget *inner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
