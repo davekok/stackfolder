@@ -22,7 +22,7 @@
 
 #define APP_ID "nl.davekok.StackFolder"
 #ifndef VERSION
-#define VERSION "0.2.1"   /* normally set by the Makefile */
+#define VERSION "0.3.0"   /* normally set by the Makefile */
 #endif
 #define FRAME_COLOR "#353535"  /* labwc theme's window.active.title.bg.color */
 #define MAX_BARS 2

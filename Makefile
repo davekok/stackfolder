@@ -1,7 +1,7 @@
 PKGS    = gtk4 gtksourceview-5
 PREFIX ?= $(HOME)/.local
 APP_ID  = nl.davekok.StackFolder
-VERSION = 0.2.1
+VERSION = 0.3.0
 # sizes that get the simpler two-row icon instead of the scalable one
 SMALL_ICONS = 16 24 32 48
 
