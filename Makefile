@@ -1,7 +1,7 @@
 PKGS    = gtk4 gtksourceview-5
 PREFIX ?= $(HOME)/.local
 APP_ID  = nl.davekok.StackFolder
-VERSION = 0.1.0
+VERSION = 0.2.0
 
 CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wextra -DVERSION=\"$(VERSION)\" $(shell pkg-config --cflags $(PKGS))
