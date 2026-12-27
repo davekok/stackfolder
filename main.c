@@ -7246,7 +7246,8 @@ static const char *css =
     "  background: rgba(40, 40, 40, 0.85); color: #eeeeec; font-size: 9pt; }"
     ".sf-zoom-label.visible { opacity: 1; transition: opacity 80ms; }"
     ".sf-views-bar { margin-bottom: 10px; }"
-    ".sf-views button { min-height: 0; padding: 3px 14px; font-size: 8.5pt; border: none;"
+    /* no theme minimum width: Open, the views and Delete fit a narrow pane */
+    ".sf-views button { min-height: 0; min-width: 0; padding: 3px 12px; font-size: 8.5pt; border: none;"
     "  box-shadow: none; background: #2e2e2e; color: #a8a8a6; }"
     ".sf-views button:hover { background: #363636; color: #eeeeec; }"
     ".sf-views button:checked { background: #464646; color: #ffffff; }"
@@ -7268,11 +7269,11 @@ static const char *css =
     ".sf-perm-bit.sf-on { background: #2f6db0; color: #ffffff; }"
     ".sf-perm-bit.sf-on:hover { background: #3a7cc2; }"
     /* Delete: quiet until hovered, then the close button's red */
-    ".sf-delete { min-height: 0; padding: 3px 14px; font-size: 8.5pt; border: none; box-shadow: none;"
+    ".sf-delete { min-height: 0; min-width: 0; padding: 3px 12px; font-size: 8.5pt; border: none; box-shadow: none;"
     "  border-radius: 8px; background: #2e2e2e; color: #a8a8a6; }"
     ".sf-delete:hover { background: #c01c28; color: #ffffff; }"
     /* Open: the folders' blue, a pill like the view tabs */
-    ".sf-open { min-height: 0; padding: 3px 14px; font-size: 8.5pt; border: none; box-shadow: none;"
+    ".sf-open { min-height: 0; min-width: 0; padding: 3px 12px; font-size: 8.5pt; border: none; box-shadow: none;"
     "  border-radius: 8px; background: #2f6db0; color: #ffffff; }"
     ".sf-open:hover { background: #3a7cc2; }"
     /* the Application fact: a drop-down that reads like the other values */
