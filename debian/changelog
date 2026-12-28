@@ -1,3 +1,9 @@
+stackfolder (0.4.3) trixie; urgency=medium
+
+  * Tabs and file list at the top.
+
+ -- Dave Kok <email@davekok.nl>  Mon, 28 Dec 2026 12:46:08 +0100
+
 stackfolder (0.4.2) trixie; urgency=medium
 
   * Debian packaging, published on apt.davekok.nl.
