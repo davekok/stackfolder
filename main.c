@@ -439,7 +439,8 @@ static double gesture_root_x(GtkGesture *g)
 /*
  * A box that places its one child at its natural height with the child's
  * middle 40% of the way down, rather than in the exact centre, which looks
- * low. When the child doesn't fit it simply fills the box.
+ * low; or, made with top_box_new, at the top. When the child doesn't fit it
+ * simply fills the box.
  */
 #define BIAS_FRACTION 0.4
 
@@ -462,7 +463,8 @@ static void bias_allocate(GtkWidget *w, int width, int height, int baseline)
     int cmin, cnat;
     gtk_widget_measure(c, GTK_ORIENTATION_VERTICAL, width, &cmin, &cnat, NULL, NULL);
     int h = MAX(cmin, MIN(cnat, height));
-    int y = CLAMP((int)(height * BIAS_FRACTION - h / 2.0), 0, MAX(0, height - h));
+    gboolean top = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "sf-top"));
+    int y = top ? 0 : CLAMP((int)(height * BIAS_FRACTION - h / 2.0), 0, MAX(0, height - h));
     gtk_widget_size_allocate(c, &(GtkAllocation){ 0, y, width, h }, -1);
     /* someone may want to know when this moves things (see sf-moved) */
     void (*moved)(gpointer) = g_object_get_data(G_OBJECT(w), "sf-moved");
@@ -475,6 +477,13 @@ static GtkWidget *bias_box_new(GtkWidget *child)
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_layout_manager(box, gtk_custom_layout_new(NULL, bias_measure, bias_allocate));
     gtk_box_append(GTK_BOX(box), child);
+    return box;
+}
+
+static GtkWidget *top_box_new(GtkWidget *child)
+{
+    GtkWidget *box = bias_box_new(child);
+    g_object_set_data(G_OBJECT(box), "sf-top", GINT_TO_POINTER(TRUE));
     return box;
 }
 
@@ -3204,8 +3213,8 @@ static GtkWidget *file_list_new(SfTab *tab)
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_list_key), tab);
     gtk_widget_add_controller(GTK_WIDGET(tab->view), keys);
 
-    /* rows a little above the middle: the scroller is only as tall as they
-     * are (scrolling once they don't fit), placed in the list area */
+    /* rows at the top: the scroller is only as tall as they are (scrolling
+     * once they don't fit), placed in the list area */
     GtkWidget *rows = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(rows), GTK_WIDGET(tab->view));
     gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(rows), TRUE);
@@ -3230,7 +3239,7 @@ static GtkWidget *file_list_new(SfTab *tab)
     GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_append(GTK_BOX(column), rows);
     gtk_box_append(GTK_BOX(column), tab->new_row);
-    GtkWidget *scroller = tab->list_area = bias_box_new(column);
+    GtkWidget *scroller = tab->list_area = top_box_new(column);
     gtk_widget_set_hexpand(scroller, TRUE);
     gtk_widget_set_vexpand(scroller, TRUE);
     gtk_widget_add_css_class(scroller, "sf-list-area");
@@ -7488,15 +7497,19 @@ static SfWindow *window_new(GtkApplication *app)
     g_signal_connect(add, "clicked", G_CALLBACK(on_add_clicked), st);
     hint_attach(st, add, "New tab (Ctrl+T)");
 
-    /* the tabs a little above the middle, the + button right below the last one */
+    /* the tabs at the top, the + button right below the last one */
     GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_append(GTK_BOX(column), GTK_WIDGET(st->list));
     gtk_box_append(GTK_BOX(column), add);
+    /* level the first tab's icon with the first file row: the list's
+     * padding (8px) and cell padding (12px) put that row's middle lower than
+     * the first tab's (row margin 2px, padding 7px) */
+    gtk_widget_set_margin_top(column, 10);
 
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
                                    GTK_POLICY_NEVER, GTK_POLICY_EXTERNAL);
-    GtkWidget *placed = bias_box_new(column);
+    GtkWidget *placed = top_box_new(column);
     g_object_set_data(G_OBJECT(placed), "sf-moved", on_tabs_moved);
     g_object_set_data(G_OBJECT(placed), "sf-moved-data", st);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), placed);
