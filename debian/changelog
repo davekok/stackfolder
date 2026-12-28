@@ -1,3 +1,10 @@
+stackfolder (0.4.4) trixie; urgency=medium
+
+  * Folder bars list from the top and no longer line up with the tab
+    icon.
+
+ -- Dave Kok <email@davekok.nl>  Mon, 28 Dec 2026 12:56:29 +0100
+
 stackfolder (0.4.3) trixie; urgency=medium
 
   * Tabs and file list at the top.

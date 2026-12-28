@@ -22,7 +22,7 @@
 
 #define APP_ID "nl.davekok.StackFolder"
 #ifndef VERSION
-#define VERSION "0.4.3"   /* normally set by the Makefile */
+#define VERSION "0.4.4"   /* normally set by the Makefile */
 #endif
 #define FRAME_COLOR "#353535"  /* labwc theme's window.active.title.bg.color */
 #define MAX_BARS 2
@@ -131,12 +131,6 @@ typedef struct {
     GListModel  *model;
     guint        tick;
     int          tries;
-    gboolean     force_center;
-    gboolean     into_view;   /* align if the highlight is out of view */
-    gboolean     realign;     /* align if the tab's icon has moved */
-    int          pad_top;     /* room above and below the rows, so the */
-    int          pad_bottom;  /* highlight can line up with the tab */
-    double       target;      /* where it was last lined up, in the scroller */
 } SfBar;
 
 struct _SfWindow {
@@ -466,10 +460,6 @@ static void bias_allocate(GtkWidget *w, int width, int height, int baseline)
     gboolean top = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(w), "sf-top"));
     int y = top ? 0 : CLAMP((int)(height * BIAS_FRACTION - h / 2.0), 0, MAX(0, height - h));
     gtk_widget_size_allocate(c, &(GtkAllocation){ 0, y, width, h }, -1);
-    /* someone may want to know when this moves things (see sf-moved) */
-    void (*moved)(gpointer) = g_object_get_data(G_OBJECT(w), "sf-moved");
-    if (moved)
-        moved(g_object_get_data(G_OBJECT(w), "sf-moved-data"));
 }
 
 static GtkWidget *bias_box_new(GtkWidget *child)
@@ -815,11 +805,10 @@ static void update_title(SfWindow *st)
 /* Folder bars                                                        */
 
 /*
- * Each bar lists the folders in one directory, the opened one highlighted.
- * The highlight lines up with the tab's icon in the sidebar, so the tab and
- * the open folders form one line across the window: when the bar appears,
- * when Back brings a highlight out of view, and when the tab's icon moves.
- * In between the bar scrolls freely.
+ * Each bar lists the folders in one directory from the top, the opened one
+ * highlighted. The bar scrolls just enough to bring the highlight into view
+ * when it appears, when Back brings it back, and when the bar is resized;
+ * in between it scrolls freely.
  */
 
 static gboolean bar_filter_func(gpointer item, gpointer data)
@@ -848,130 +837,53 @@ static int bar_find(SfBar *bar)
     return -1;
 }
 
-/* The rows with pad_top above them and pad_bottom below. */
-static void bar_pad_measure(GtkWidget *w, GtkOrientation o, int for_size,
-                            int *min, int *nat, int *min_base, int *nat_base)
-{
-    SfBar *bar = g_object_get_data(G_OBJECT(w), "sf-bar");
-    GtkWidget *c = gtk_widget_get_first_child(w);
-    *min = *nat = 0;
-    *min_base = *nat_base = -1;
-    if (c && gtk_widget_should_layout(c))
-        gtk_widget_measure(c, o, for_size, min, nat, NULL, NULL);
-    if (o == GTK_ORIENTATION_VERTICAL) {
-        *min += bar->pad_top + bar->pad_bottom;
-        *nat += bar->pad_top + bar->pad_bottom;
-    }
-}
-
-static void bar_pad_allocate(GtkWidget *w, int width, int height, int baseline)
-{
-    (void)baseline;
-    SfBar *bar = g_object_get_data(G_OBJECT(w), "sf-bar");
-    GtkWidget *c = gtk_widget_get_first_child(w);
-    if (!c || !gtk_widget_should_layout(c))
-        return;
-    int cmin, cnat;
-    gtk_widget_measure(c, GTK_ORIENTATION_VERTICAL, width, &cmin, &cnat, NULL, NULL);
-    int h = MAX(cmin, MIN(cnat, height - bar->pad_top));
-    gtk_widget_size_allocate(c, &(GtkAllocation){ 0, bar->pad_top, width, h }, -1);
-}
-
-/* Where in the scroller the tab's icon has its middle; without a visible
- * icon, 40% of the way down. */
-static double bar_target(SfBar *bar, double page, double row_height)
-{
-    GtkWidget *row = bar->tab->row;
-    graphene_rect_t r;
-    double y = page * BIAS_FRACTION;
-    if (row && gtk_widget_get_mapped(row) &&
-        gtk_widget_compute_bounds(row, bar->scroller, &r))
-        y = r.origin.y + r.size.height / 2;
-    double half = MIN(row_height, page) / 2;
-    return CLAMP(y, half, page - half);
-}
-
 /*
- * Scroll the highlighted row level with the tab's icon once the bar has its
- * size, padding the rows where the list is too short to scroll that far.
- * Unless forced only when asked to and the row is out of view (into_view),
- * or the icon has moved since (realign).
+ * Scroll the highlighted row into view, as little as needed, once the bar
+ * has its size.
  */
-static gboolean bar_center_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
+static gboolean bar_reveal_tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data)
 {
     (void)widget; (void)clock;
     SfBar *bar = data;
     GtkListBoxRow *row = gtk_list_box_get_selected_row(bar->list);
     GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(bar->scroller));
     double page = gtk_adjustment_get_page_size(adj);
-    int rows = gtk_widget_get_height(GTK_WIDGET(bar->list));
     graphene_rect_t b;
-    if (!row || page <= 1 || rows <= 0 ||
-        !gtk_widget_compute_bounds(GTK_WIDGET(row), GTK_WIDGET(bar->list), &b) ||
-        b.size.height <= 0)
-        goto retry;  /* not laid out yet */
-
+    if (!row || page <= 1 || gtk_widget_get_height(GTK_WIDGET(row)) <= 0 ||
+        !gtk_widget_compute_bounds(GTK_WIDGET(row), GTK_WIDGET(bar->list), &b)) {
+        if (++bar->tries < 30)
+            return G_SOURCE_CONTINUE;  /* not laid out yet */
+        bar->tick = 0;
+        return G_SOURCE_REMOVE;
+    }
     double value = gtk_adjustment_get_value(adj);
-    double target = bar_target(bar, page, b.size.height);
-    double top = bar->pad_top + b.origin.y;
-    if (!bar->force_center) {
-        gboolean visible = top >= value && top + b.size.height <= value + page;
-        gboolean moved = fabs(target - bar->target) >= 0.5;
-        if (!(bar->into_view && !visible) && !(bar->realign && moved))
-            goto done;
+    /* with the list's own padding around it, so the row clears the edge */
+    double top = b.origin.y - 4, bottom = b.origin.y + b.size.height + 4;
+    double want = top < value ? MAX(0, top) : bottom > value + page ? MIN(top, bottom - page) : value;
+    if (want != value) {
+        if (gtk_adjustment_get_upper(adj) < want + page - 0.5 && ++bar->tries < 30)
+            return G_SOURCE_CONTINUE;  /* the scroller hasn't taken the rows' height yet */
+        gtk_adjustment_set_value(adj, want);
     }
-
-    double mid = b.origin.y + b.size.height / 2;
-    int pad_top = MAX(0, (int)lround(target - mid));
-    double want = pad_top + mid - target;
-    int pad_bottom = MAX(0, (int)ceil(want + page - pad_top - rows));
-    if (pad_top != bar->pad_top || pad_bottom != bar->pad_bottom) {
-        bar->pad_top = pad_top;
-        bar->pad_bottom = pad_bottom;
-        gtk_widget_queue_resize(gtk_widget_get_parent(GTK_WIDGET(bar->list)));
-        goto retry;  /* scroll once the padding is in */
-    }
-    if (gtk_adjustment_get_upper(adj) < want + page - 0.5)
-        goto retry;
-    gtk_adjustment_set_value(adj, want);
-    bar->target = target;
-done:
-    bar->force_center = bar->into_view = bar->realign = FALSE;
-    bar->tick = 0;
-    return G_SOURCE_REMOVE;
-retry:
-    if (++bar->tries < 30)
-        return G_SOURCE_CONTINUE;
-    bar->force_center = bar->into_view = bar->realign = FALSE;
     bar->tick = 0;
     return G_SOURCE_REMOVE;
 }
 
-static void bar_center(SfBar *bar, gboolean force)
+static void bar_reveal(SfBar *bar)
 {
-    bar->force_center = bar->force_center || force;
-    bar->into_view = TRUE;
     bar->tries = 0;
     if (!bar->tick)
-        bar->tick = gtk_widget_add_tick_callback(bar->scroller, bar_center_tick, bar, NULL);
-}
-
-/* Line the bar up again if the tab's icon has moved. */
-static void bar_realign(SfBar *bar)
-{
-    bar->realign = TRUE;
-    bar->tries = 0;
-    if (!bar->tick)
-        bar->tick = gtk_widget_add_tick_callback(bar->scroller, bar_center_tick, bar, NULL);
+        bar->tick = gtk_widget_add_tick_callback(bar->scroller, bar_reveal_tick, bar, NULL);
 }
 
 static void on_bar_page_size(GtkAdjustment *adj, GParamSpec *pspec, SfBar *bar)
 {
     (void)adj; (void)pspec;
-    bar_realign(bar);
+    if (gtk_list_box_get_selected_row(bar->list))
+        bar_reveal(bar);
 }
 
-static void bar_highlight(SfBar *bar, gboolean center, gboolean force)
+static void bar_highlight(SfBar *bar, gboolean reveal)
 {
     if (bar->dl && gtk_directory_list_is_loading(bar->dl))
         return;  /* done when loading finishes */
@@ -981,15 +893,15 @@ static void bar_highlight(SfBar *bar, gboolean center, gboolean force)
         gtk_list_box_select_row(bar->list, row);
     else
         gtk_list_box_unselect_all(bar->list);
-    if (row && center)
-        bar_center(bar, force);
+    if (row && reveal)
+        bar_reveal(bar);
 }
 
 static void on_bar_loading(GtkDirectoryList *dl, GParamSpec *pspec, SfBar *bar)
 {
     (void)dl; (void)pspec;
     if (!gtk_directory_list_is_loading(bar->dl))
-        bar_highlight(bar, TRUE, bar->force_center);
+        bar_highlight(bar, TRUE);
 }
 
 static void on_bar_items_changed(GListModel *model, guint pos, guint removed,
@@ -997,7 +909,7 @@ static void on_bar_items_changed(GListModel *model, guint pos, guint removed,
 {
     (void)model; (void)pos; (void)removed; (void)added;
     if (!bar->dl || !gtk_directory_list_is_loading(bar->dl))
-        bar_highlight(bar, FALSE, FALSE);  /* rows may have been rebuilt */
+        bar_highlight(bar, FALSE);  /* rows may have been rebuilt */
 }
 
 static void bar_navigate(SfTab *tab, guint index, GFile *file);
@@ -1096,7 +1008,6 @@ static SfBar *bar_new(SfTab *tab, GFile *dir, GFile *sel)
     bar->tab = tab;
     bar->dir = dir ? g_object_ref(dir) : NULL;
     bar->sel = g_object_ref(sel);
-    bar->force_center = TRUE;
 
     if (dir) {
         bar->dl = gtk_directory_list_new(BAR_ATTRS, dir);
@@ -1130,12 +1041,7 @@ static SfBar *bar_new(SfTab *tab, GFile *dir, GFile *sel)
     bar->scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(bar->scroller),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    GtkWidget *padded = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_widget_set_layout_manager(padded,
-        gtk_custom_layout_new(NULL, bar_pad_measure, bar_pad_allocate));
-    g_object_set_data(G_OBJECT(padded), "sf-bar", bar);
-    gtk_box_append(GTK_BOX(padded), GTK_WIDGET(bar->list));
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(bar->scroller), padded);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(bar->scroller), GTK_WIDGET(bar->list));
     g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(bar->scroller)),
                      "notify::page-size", G_CALLBACK(on_bar_page_size), bar);
     gtk_widget_set_size_request(bar->scroller, bar_width, -1);
@@ -1161,29 +1067,13 @@ static SfBar *bar_new(SfTab *tab, GFile *dir, GFile *sel)
     g_signal_connect(bar->model, "items-changed", G_CALLBACK(on_bar_items_changed), bar);
     if (bar->dl)
         g_signal_connect(bar->dl, "notify::loading", G_CALLBACK(on_bar_loading), bar);
-    bar_highlight(bar, TRUE, TRUE);
+    bar_highlight(bar, TRUE);
     return bar;
 }
 
 static SfBar *bar_from_widget(GtkWidget *w)
 {
     return g_object_get_data(G_OBJECT(w), "sf-bar");
-}
-
-/* The tab's icon may have moved: keep its bars in line with it. */
-static void tab_realign_bars(SfTab *tab)
-{
-    if (!tab_live(tab))
-        return;
-    for (guint j = 0; j < tab->bars->len; j++)
-        bar_realign(bar_from_widget(g_ptr_array_index(tab->bars, j)));
-}
-
-static void on_tabs_moved(gpointer data)
-{
-    SfWindow *st = data;
-    if (st->current)
-        tab_realign_bars(st->current);
 }
 
 /*
@@ -1211,7 +1101,7 @@ static void bars_sync(SfTab *tab)
             g_ptr_array_add(keep, g_object_ref(bar->widget));
             if (!files_equal(bar->sel, sel)) {
                 g_set_object(&bar->sel, sel);
-                bar_highlight(bar, TRUE, FALSE);
+                bar_highlight(bar, TRUE);
             }
         } else {
             bar = bar_new(tab, dir, sel);
@@ -5837,7 +5727,7 @@ static void toggle_hidden(GtkApplication *app)
                 SfBar *bar = bar_from_widget(g_ptr_array_index(tab->bars, j));
                 if (bar->filter)
                     gtk_filter_changed(bar->filter, GTK_FILTER_CHANGE_DIFFERENT);
-                bar_highlight(bar, TRUE, FALSE);
+                bar_highlight(bar, TRUE);
             }
         }
     }
@@ -6667,7 +6557,6 @@ static void on_row_selected(GtkListBox *list, GtkListBoxRow *row, SfWindow *st)
     st->current = tab;
     gtk_list_box_unselect_all(list == st->list ? st->parked : st->list);
     gtk_stack_set_visible_child(st->stack, tab->page);
-    tab_realign_bars(tab);
     if (st->editing)
         path_edit_end(st);
     update_title(st);
@@ -7510,8 +7399,6 @@ static SfWindow *window_new(GtkApplication *app)
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
                                    GTK_POLICY_NEVER, GTK_POLICY_EXTERNAL);
     GtkWidget *placed = top_box_new(column);
-    g_object_set_data(G_OBJECT(placed), "sf-moved", on_tabs_moved);
-    g_object_set_data(G_OBJECT(placed), "sf-moved-data", st);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), placed);
     gtk_widget_set_vexpand(scroller, TRUE);
 

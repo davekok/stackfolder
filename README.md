@@ -44,10 +44,8 @@ Selecting nothing shows the folder itself; selecting several sums them up.
 Drag the line at the pane's left edge to resize it.
 
 Double-click a folder to open it: a **folder bar** appears to the left of the
-list with that folder highlighted among its siblings and scrollable. The
-highlight lines up with the tab's icon in the strip, so the tab and its open
-folders read as one line across the window. Up to two bars are visible;
-opening a third slides the older ones out to the left. Click a folder in a bar to switch to it (the bars to its right
+list with that folder highlighted among its siblings and scrollable. Up to
+two bars are visible; opening a third slides the older ones out to the left. Click a folder in a bar to switch to it (the bars to its right
 close). **Back** (the ‹ button, Alt+←, Alt+↑, Backspace or the mouse's back
 button) closes the last bar, bringing hidden bars back into view; it stops at
 the tab's starting folder. Each tab keeps its own bars; double-click a tab to
