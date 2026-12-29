@@ -1,3 +1,12 @@
+stackfolder (0.4.5) trixie; urgency=medium
+
+  * Colours, including the red folder marks, come from the Stack theme
+    when stack-theme is installed, and follow a change of theme at once.
+  * Settings move from ~/.config/stackfolder/settings.ini to
+    ~/.stack/stackfolder/settings.ini.
+
+ -- Dave Kok <email@davekok.nl>  Tue, 29 Dec 2026 12:37:48 +0100
+
 stackfolder (0.4.4) trixie; urgency=medium
 
   * Folder bars list from the top and no longer line up with the tab

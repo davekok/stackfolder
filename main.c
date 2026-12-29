@@ -13,18 +13,21 @@
  */
 #include <gtk/gtk.h>
 #include <gtksourceview/gtksource.h>
+#include <errno.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <grp.h>
 #include <pwd.h>
 #include <unistd.h>
 
+#include "client/stack-theme-client.h"
+
 #define APP_ID "nl.davekok.StackFolder"
 #ifndef VERSION
-#define VERSION "0.4.4"   /* normally set by the Makefile */
+#define VERSION "0.4.5"   /* normally set by the Makefile */
 #endif
-#define FRAME_COLOR "#353535"  /* labwc theme's window.active.title.bg.color */
 #define MAX_BARS 2
 #define BAR_WIDTH_DEFAULT 200
 #define BAR_WIDTH_MIN 110
@@ -215,13 +218,42 @@ static const char *sort_keys[4] = { "name", "type", "size", "modified" };
 static int  sort_column = 0;
 static gboolean sort_desc = FALSE;
 
+/* Stack keeps what a user makes in ~/.stack, mode 0700. */
+static char *stack_dir(void)
+{
+    char *dir = g_build_filename(g_get_home_dir(), ".stack", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    return dir;
+}
+
 static char *settings_path(void)
 {
-    return g_build_filename(g_get_user_config_dir(), "stackfolder", "settings.ini", NULL);
+    char *dir = stack_dir();
+    char *path = g_build_filename(dir, "stackfolder", "settings.ini", NULL);
+    g_free(dir);
+    return path;
+}
+
+/* Up to 0.4.4 the settings were in ~/.config/stackfolder: move them, once.
+ * If both exist, the new one wins and the old one is left alone. */
+static void settings_move(void)
+{
+    char *path = settings_path();
+    char *old = g_build_filename(g_get_user_config_dir(), "stackfolder", "settings.ini", NULL);
+    if (!g_file_test(path, G_FILE_TEST_EXISTS) && g_file_test(old, G_FILE_TEST_EXISTS)) {
+        char *dir = g_path_get_dirname(path);
+        g_mkdir_with_parents(dir, 0700);
+        if (rename(old, path) != 0)
+            g_warning("can't move %s to %s: %s", old, path, g_strerror(errno));
+        g_free(dir);
+    }
+    g_free(old);
+    g_free(path);
 }
 
 static void settings_load(void)
 {
+    settings_move();
     char *path = settings_path();
     GKeyFile *kf = g_key_file_new();
     if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
@@ -309,32 +341,123 @@ static void set_icon(GtkWidget *image, const char *name)
 
 /*
  * Folders get the app icon's red folder, not the theme's: a flat shape drawn
- * from SVG at twice the size, for fractionally scaled outputs, and kept.
+ * from SVG at twice the size, for fractionally scaled outputs, and kept. The
+ * red is the Stack theme's folder-mark: when the theme changes, each kept
+ * icon is drawn again and the images showing it follow.
  */
-#define FOLDER_RED "#ff4f4f"
-static GdkPaintable *folder_paintable(int size)
+struct _SfFolderIcon {
+    GObject parent;
+    int size;
+    GdkRGBA color;
+    GdkTexture *texture;
+};
+#define SF_TYPE_FOLDER_ICON (sf_folder_icon_get_type())
+G_DECLARE_FINAL_TYPE(SfFolderIcon, sf_folder_icon, SF, FOLDER_ICON, GObject)
+
+static void sf_folder_icon_snapshot(GdkPaintable *p, GdkSnapshot *s, double w, double h)
 {
-    static GHashTable *cache;
-    if (!cache)
-        cache = g_hash_table_new_full(NULL, NULL, NULL, g_object_unref);
-    GdkPaintable *p = g_hash_table_lookup(cache, GINT_TO_POINTER(size));
-    if (p)
-        return p;
-    static const char svg[] =
+    SfFolderIcon *self = SF_FOLDER_ICON(p);
+    if (self->texture)
+        gdk_paintable_snapshot(GDK_PAINTABLE(self->texture), s, w, h);
+}
+
+static int sf_folder_icon_width(GdkPaintable *p)
+{
+    return SF_FOLDER_ICON(p)->size * 2;
+}
+
+static GdkPaintableFlags sf_folder_icon_flags(GdkPaintable *p)
+{
+    (void)p;
+    return GDK_PAINTABLE_STATIC_SIZE;
+}
+
+static void sf_folder_icon_paintable_init(GdkPaintableInterface *iface)
+{
+    iface->snapshot = sf_folder_icon_snapshot;
+    iface->get_intrinsic_width = sf_folder_icon_width;
+    iface->get_intrinsic_height = sf_folder_icon_width;
+    iface->get_flags = sf_folder_icon_flags;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(SfFolderIcon, sf_folder_icon, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(GDK_TYPE_PAINTABLE, sf_folder_icon_paintable_init))
+
+static void sf_folder_icon_finalize(GObject *o)
+{
+    g_clear_object(&SF_FOLDER_ICON(o)->texture);
+    G_OBJECT_CLASS(sf_folder_icon_parent_class)->finalize(o);
+}
+
+static void sf_folder_icon_class_init(SfFolderIconClass *klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = sf_folder_icon_finalize;
+}
+
+static void sf_folder_icon_init(SfFolderIcon *self)
+{
+    (void)self;
+}
+
+/* Draw the icon in the theme's folder-mark, if that changed. */
+static void sf_folder_icon_render(SfFolderIcon *self)
+{
+    GdkRGBA c = stack_theme_client_rgba(STACK_THEME_FOLDER_MARK);
+    if (self->texture && gdk_rgba_equal(&c, &self->color))
+        return;
+    self->color = c;
+    char opacity[G_ASCII_DTOSTR_BUF_SIZE];  /* a point, whatever the locale */
+    g_ascii_formatd(opacity, sizeof opacity, "%.3f", c.alpha);
+    char *svg = g_strdup_printf(
         "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'>"
-        "<path fill='" FOLDER_RED "' d='M1.5 3.6a1.1 1.1 0 0 1 1.1-1.1h3.5l1.6 1.8h5.7"
-        "a1.1 1.1 0 0 1 1.1 1.1v7.2a1.1 1.1 0 0 1-1.1 1.1H2.6a1.1 1.1 0 0 1-1.1-1.1z'/></svg>";
-    GInputStream *in = g_memory_input_stream_new_from_data(svg, sizeof svg - 1, NULL);
-    GdkPixbuf *pb = gdk_pixbuf_new_from_stream_at_scale(in, size * 2, size * 2, TRUE, NULL, NULL);
+        "<path fill='#%02x%02x%02x' fill-opacity='%s' d='M1.5 3.6a1.1 1.1 0 0 1 1.1-1.1h3.5"
+        "l1.6 1.8h5.7a1.1 1.1 0 0 1 1.1 1.1v7.2a1.1 1.1 0 0 1-1.1 1.1H2.6a1.1 1.1 0 0 1-1.1-1.1z'/>"
+        "</svg>",
+        (int)lround(c.red * 255), (int)lround(c.green * 255), (int)lround(c.blue * 255), opacity);
+    GInputStream *in = g_memory_input_stream_new_from_data(svg, -1, g_free);
+    GdkPixbuf *pb = gdk_pixbuf_new_from_stream_at_scale(in, self->size * 2, self->size * 2,
+                                                        TRUE, NULL, NULL);
     g_object_unref(in);
     if (!pb)
-        return NULL;
+        return;
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    p = GDK_PAINTABLE(gdk_texture_new_for_pixbuf(pb));
+    GdkTexture *texture = gdk_texture_new_for_pixbuf(pb);
 G_GNUC_END_IGNORE_DEPRECATIONS
     g_object_unref(pb);
-    g_hash_table_insert(cache, GINT_TO_POINTER(size), p);
-    return p;
+    gboolean had = self->texture != NULL;
+    g_clear_object(&self->texture);
+    self->texture = texture;
+    if (had)
+        gdk_paintable_invalidate_contents(GDK_PAINTABLE(self));
+}
+
+static GHashTable *folder_icons;  /* size -> SfFolderIcon */
+
+static GdkPaintable *folder_paintable(int size)
+{
+    if (!folder_icons)
+        folder_icons = g_hash_table_new_full(NULL, NULL, NULL, g_object_unref);
+    SfFolderIcon *icon = g_hash_table_lookup(folder_icons, GINT_TO_POINTER(size));
+    if (icon)
+        return icon->texture ? GDK_PAINTABLE(icon) : NULL;
+    icon = g_object_new(SF_TYPE_FOLDER_ICON, NULL);
+    icon->size = size;
+    sf_folder_icon_render(icon);
+    g_hash_table_insert(folder_icons, GINT_TO_POINTER(size), icon);
+    return icon->texture ? GDK_PAINTABLE(icon) : NULL;
+}
+
+/* The Stack theme changed: CSS follows by itself, the folder icons don't. */
+static void on_theme_changed(void *data)
+{
+    (void)data;
+    if (!folder_icons)
+        return;
+    GHashTableIter it;
+    gpointer icon;
+    g_hash_table_iter_init(&it, folder_icons);
+    while (g_hash_table_iter_next(&it, NULL, &icon))
+        sf_folder_icon_render(icon);
 }
 
 /* A file's icon in an image: the red folder for folders, else the theme's. */
@@ -7140,21 +7263,21 @@ static void build_titlebar(SfWindow *st)
 /* Window                                                             */
 
 static const char *css =
-    ".sf-sidebar { background: " FRAME_COLOR "; }"
+    ".sf-sidebar { background: var(--st-frame); }"
     ".sf-sidebar scrolledwindow, .sf-sidebar viewport, .sf-sidebar list"
     "  { background: transparent; }"
-    ".sf-sidebar row { padding: 7px 0; margin: 2px 4px; border-radius: 6px; color: #a8a8a6; }"
+    ".sf-sidebar row { padding: 7px 0; margin: 2px 4px; border-radius: 6px; color: var(--st-text-dim); }"
     ".sf-sidebar .sf-parked { margin-bottom: 4px; }"
-    ".sf-sidebar .sf-dropline { background: #ffffff; border-radius: 1px; }"
+    ".sf-sidebar .sf-dropline { background: var(--st-text-strong); border-radius: 1px; }"
     ".sf-sidebar :drop(active) { box-shadow: none; }"
     /* no backgrounds: hovered and selected icons are just drawn bright white */
     ".sf-sidebar row, .sf-sidebar row:hover, .sf-sidebar row:selected,"
     ".sf-sidebar row:selected:hover, .sf-sidebar row:focus"
     "  { background: none; box-shadow: none; outline: none; }"
-    ".sf-sidebar row:hover, .sf-sidebar row:selected { color: #ffffff; }"
+    ".sf-sidebar row:hover, .sf-sidebar row:selected { color: var(--st-text-strong); }"
     ".sf-sidebar .sf-add { margin: 0 4px 2px; padding: 2px 0 6px; min-height: 0;"
-    "  border-radius: 6px; color: #a8a8a6; }"
-    ".sf-sidebar .sf-add:hover { background: none; box-shadow: none; color: #ffffff; }"
+    "  border-radius: 6px; color: var(--st-text-dim); }"
+    ".sf-sidebar .sf-add:hover { background: none; box-shadow: none; color: var(--st-text-strong); }"
     /* our own frame in the labwc theme's colour */
     "window.csd, .sf-frame { border-radius: 8px; }"
     "window.csd.maximized, window.csd.fullscreen, window.csd.tiled,"
@@ -7163,16 +7286,16 @@ static const char *css =
     "window.maximized .sf-frame, window.fullscreen .sf-frame, window.tiled .sf-frame,"
     "window.tiled-top .sf-frame, window.tiled-bottom .sf-frame, window.tiled-left .sf-frame,"
     "window.tiled-right .sf-frame { border-radius: 0; }"
-    ".sf-frame { background: " FRAME_COLOR "; }"
+    ".sf-frame { background: var(--st-frame); }"
     /* the shadow fills the seam with the title bar: at fractional scales they
      * meet mid-pixel, each half transparent there, and the desktop showed through */
-    ".sf-body { background: " FRAME_COLOR "; }"
+    ".sf-body { background: var(--st-frame); }"
     "window.csd:not(.maximized):not(.fullscreen):not(.tiled) .sf-body"
     "  { padding: 0 4px 4px 0; }"
     /* no background of its own: at fractional scales a black one would show
      * as a hairline along the edges of the details pane */
     ".sf-content { border-radius: 8px; }"
-    ".sf-empty-page { background: #000000; }"
+    ".sf-empty-page { background: var(--st-base); }"
     /* rounded all round: on the left it stacks on the last folder bar; its
      * bottom lines up with the preview's (.sf-preview's bottom padding) */
     ".sf-list-frame { border-radius: 8px; margin-bottom: 12px; }"
@@ -7180,134 +7303,145 @@ static const char *css =
     "window.maximized .sf-content, window.tiled .sf-content { border-radius: 8px 0 0 0; }"
     "window.fullscreen .sf-content { border-radius: 0; }"
     /* title bar */
-    ".sf-titlebar { background: " FRAME_COLOR "; min-height: 29px; }"
-    ".sf-appname { font-family: Sans; font-size: 9pt; color: #a8a8a6; }"
-    ".sf-appname:backdrop { color: #919190; }"
+    ".sf-titlebar { background: var(--st-frame); min-height: 29px; }"
+    ".sf-appname { font-family: var(--st-font-ui); font-size: var(--st-size-label); color: var(--st-text-dim); }"
+    ".sf-appname:backdrop { color: var(--st-text-backdrop); }"
     ".sf-wbutton { min-width: 30px; min-height: 29px; padding: 0; margin: 0;"
-    "  border-radius: 0; color: #eeeeec; background: none; box-shadow: none; }"
-    ".sf-wbutton:backdrop { color: #919190; }"
-    ".sf-wbutton:hover { background: #4c4c4c; }"
-    ".sf-wclose:hover { background: #c01c28; color: #ffffff; }"
+    "  border-radius: 0; color: var(--st-text); background: none; box-shadow: none; }"
+    ".sf-wbutton:backdrop { color: var(--st-text-backdrop); }"
+    ".sf-wbutton:hover { background: var(--st-frame-hover); }"
+    ".sf-wclose:hover { background: var(--st-danger); color: var(--st-danger-fill-text); }"
     ".sf-back { min-width: 26px; }"
-    ".sf-back:disabled { color: #5c5c5a; }"
-    ".sf-path { font-family: Sans; font-size: 9pt; font-weight: bold; color: #eeeeec;"
+    ".sf-back:disabled { color: var(--st-text-disabled); }"
+    ".sf-path { font-family: var(--st-font-ui); font-size: var(--st-size-label); font-weight: bold;"
+    "  color: var(--st-text);"
     "  padding: 3px 8px; border-radius: 5px; }"
-    ".sf-path:hover { background: #444444; }"
-    ".sf-path:backdrop { color: #919190; }"
-    ".sf-path.sf-placeholder { font-weight: normal; color: #8a8a88; }"
-    ".sf-path-edit { font-family: Sans; font-size: 9pt; color: #ffffff; background: #1e1e1e;"
-    "  padding: 3px 8px; border-radius: 5px; caret-color: #ffffff; min-height: 0; }"
-    ".sf-path-edit.error { background: #5a1e22; transition: background 150ms; }"
-    ".sf-path-edit selection { background: #3d5a80; }"
+    ".sf-path:hover { background: var(--st-frame-hover); }"
+    ".sf-path:backdrop { color: var(--st-text-backdrop); }"
+    ".sf-path.sf-placeholder { font-weight: normal; color: var(--st-text-muted); }"
+    ".sf-path-edit { font-family: var(--st-font-ui); font-size: var(--st-size-label);"
+    "  color: var(--st-text-strong); background: var(--st-field); padding: 3px 8px; border-radius: 5px;"
+    "  caret-color: var(--st-text-strong); min-height: 0; }"
+    ".sf-path-edit.error { background: var(--st-error-bg); transition: background 150ms; }"
+    ".sf-path-edit selection { background: var(--st-selection); }"
     /* folder bars */
     /*
      * Rounded on the left, stacked: each bar's shadow runs on under the next
      * one, so its colour shows in the next bar's corners. It also fills the
      * mid-pixel seam between bars at fractional scales.
      */
-    ".sf-bar { background: #141414; border-radius: 8px 0 0 8px; box-shadow: 8px 0 #141414; }"
-    ".sf-bar.sf-bar-mid { background: #0e0e0e; box-shadow: 8px 0 #0e0e0e; }"
+    ".sf-bar { background: var(--st-side-1); border-radius: 8px 0 0 8px; box-shadow: 8px 0 var(--st-side-1); }"
+    ".sf-bar.sf-bar-mid { background: var(--st-side-2); box-shadow: 8px 0 var(--st-side-2); }"
     ".sf-bar list { background: transparent; padding: 4px 0; }"
-    ".sf-bar row { padding: 3px 10px; margin: 0 4px; border-radius: 5px; color: #9a9a98;"
-    "  font-size: 9.5pt; min-height: 0; }"
-    ".sf-bar row:hover { background: #222222; color: #eeeeec; }"
+    ".sf-bar row { padding: 3px 10px; margin: 0 4px; border-radius: 5px;"
+    "  color: var(--st-text-muted); font-size: var(--st-size-body); min-height: 0; }"
+    ".sf-bar row:hover { background: var(--st-row-hover); color: var(--st-text); }"
     /* the blue of the app icon's highlighted folders, deepened for white text */
-    ".sf-bar row:selected, .sf-bar row:selected:hover { background: #2f6db0; color: #ffffff; }"
+    ".sf-bar row:selected, .sf-bar row:selected:hover"
+    "  { background: var(--st-accent); color: var(--st-accent-text); }"
     /* resize grips blend in with what's around them; a line shows on hover only */
     ".sf-grip { min-width: 5px; background: none; box-shadow: none; }"
-    ".sf-grip:hover { box-shadow: inset 1px 0 #6a6a6a; }"
+    ".sf-grip:hover { box-shadow: inset 1px 0 var(--st-text-faint); }"
     /* file list: black, like the terminal */
-    ".sf-list, .sf-list > listview, .sf-list-area { background: #000000; font-size: 9.5pt; }"
+    ".sf-list, .sf-list > listview, .sf-list-area"
+    "  { background: var(--st-base); font-size: var(--st-size-body); }"
     ".sf-list > listview { padding: 8px 0; }"
     ".sf-list > listview > row { border-radius: 8px; }"
     ".sf-list > listview > row > cell { padding: 12px 14px; }"
-    ".sf-list > listview > row:hover { background: #161616; }"
+    ".sf-list > listview > row:hover { background: var(--st-list-hover); }"
     /* the same blue as the folder bars' highlight */
     ".sf-list > listview > row:selected, .sf-list > listview > row:selected:hover"
-    "  { background: #2f6db0; color: #ffffff; }"
+    "  { background: var(--st-accent); color: var(--st-accent-text); }"
     /* the row below the list that makes a new item: duller than the rest */
-    ".sf-new-row { padding: 12px 14px; margin-bottom: 8px; border-radius: 8px; color: #6e6e6c;"
-    "  font-size: 9.5pt; }"
-    ".sf-new-row:hover { background: #161616; color: #a8a8a6; }"
-    ".sf-new-row.sf-active, .sf-new-row.sf-active:hover { background: #2f6db0; color: #ffffff; }"
+    ".sf-new-row { padding: 12px 14px; margin-bottom: 8px; border-radius: 8px;"
+    "  color: var(--st-text-faint); font-size: var(--st-size-body); }"
+    ".sf-new-row:hover { background: var(--st-list-hover); color: var(--st-text-dim); }"
+    ".sf-new-row.sf-active, .sf-new-row.sf-active:hover"
+    "  { background: var(--st-accent); color: var(--st-accent-text); }"
     ".sf-colgrip > box { min-width: 1px; background: transparent; }"
-    ".sf-colgrip:hover > box { background: #6a6a6a; }"
-    ".sf-drop { background: #2d5a8c; border-radius: 5px; }"
-    ".sf-list > listview > row.sf-drop { background: #2d5a8c; }"
-    ".sf-sidebar row.sf-drop { color: #ffffff; background: #2d5a8c; }"
-    ".sf-dim { color: #9a9a98; }"
-    ".sf-list > listview > row:selected .sf-dim { color: #dcdcda; }"  /* readable on the blue */
+    ".sf-colgrip:hover > box { background: var(--st-text-faint); }"
+    ".sf-drop { background: var(--st-drop); border-radius: 5px; }"
+    ".sf-list > listview > row.sf-drop { background: var(--st-drop); }"
+    ".sf-sidebar row.sf-drop { color: var(--st-text-strong); background: var(--st-drop); }"
+    ".sf-dim { color: var(--st-text-muted); }"
+    ".sf-list > listview > row:selected .sf-dim { color: var(--st-text-body); }"  /* readable on the blue */
     ".sf-link { font-style: italic; }"
-    ".sf-status { color: #777775; }"
-    ".sf-empty-title { color: #cfcfcd; font-size: 12pt; }"
+    ".sf-status { color: var(--st-text-faint); }"
+    ".sf-empty-title { color: var(--st-text-body); font-size: var(--st-size-xlarge); }"
     /* details */
-    ".sf-details { background: " FRAME_COLOR "; }"  /* one with the title bar */
+    ".sf-details { background: var(--st-frame); }"  /* one with the title bar */
     ".sf-details-box { padding: 28px 16px 20px 16px; }"
     ".sf-preview { padding: 12px 12px 12px 12px; }"
-    ".sf-preview-frame { border-radius: 12px; background: #0a0a0a; }"
+    ".sf-preview-frame { border-radius: 12px; background: var(--st-preview); }"
     ".sf-folder-preview { padding: 10px 6px; }"
     ".sf-folder-preview flowboxchild { padding: 0; border-radius: 8px; }"
-    ".sf-folder-preview flowboxchild:hover { background: rgba(255,255,255,0.04); }"
-    ".sf-folder-preview flowboxchild:active { background: rgba(255,255,255,0.08); }"
-    ".sf-folder-entry { padding: 8px 4px; color: #c8c8c6; font-size: 9pt; }"
-    ".sf-folder-more { padding: 10px 8px 4px 8px; color: #6e6e6c; }"
+    ".sf-folder-preview flowboxchild:hover"
+    "  { background: color-mix(in srgb, var(--st-text) 4%, transparent); }"
+    ".sf-folder-preview flowboxchild:active"
+    "  { background: color-mix(in srgb, var(--st-text) 8%, transparent); }"
+    ".sf-folder-entry { padding: 8px 4px; color: var(--st-text-body); font-size: var(--st-size-label); }"
+    ".sf-folder-more { padding: 10px 8px 4px 8px; color: var(--st-text-faint); }"
     /* space at the top and bottom that stays put while the text scrolls */
     ".sf-preview-textframe { padding: 10px 0; }"
-    ".sf-preview-text, .sf-preview-text > text { font-size: 8.5pt; background: #0a0a0a; color: #cfcfcd; }"
+    ".sf-preview-text, .sf-preview-text > text"
+    "  { font-size: var(--st-size-small); background: var(--st-preview); color: var(--st-text-body); }"
     ".sf-preview-frame scrolledwindow, .sf-preview-frame viewport { background: transparent; }"
     ".sf-zoom-label { opacity: 0; transition: opacity 300ms; padding: 3px 10px; border-radius: 8px;"
-    "  background: rgba(40, 40, 40, 0.85); color: #eeeeec; font-size: 9pt; }"
+    "  background: color-mix(in srgb, var(--st-popover) 85%, transparent); color: var(--st-text);"
+    "  font-size: var(--st-size-label); }"
     ".sf-zoom-label.visible { opacity: 1; transition: opacity 80ms; }"
     ".sf-views-bar { margin-bottom: 10px; }"
     /* no theme minimum width: Open, the views and Delete fit a narrow pane */
-    ".sf-views button { min-height: 0; min-width: 0; padding: 3px 12px; font-size: 8.5pt; border: none;"
-    "  box-shadow: none; background: #2e2e2e; color: #a8a8a6; }"
-    ".sf-views button:hover { background: #363636; color: #eeeeec; }"
-    ".sf-views button:checked { background: #464646; color: #ffffff; }"
+    ".sf-views button { min-height: 0; min-width: 0; padding: 3px 12px; font-size: var(--st-size-small);"
+    "  border: none; box-shadow: none; background: var(--st-button); color: var(--st-text-dim); }"
+    ".sf-views button:hover { background: var(--st-button-hover); color: var(--st-text); }"
+    ".sf-views button:checked { background: var(--st-button-checked); color: var(--st-text-strong); }"
     ".sf-views button:first-child { border-radius: 8px 0 0 8px; }"
     ".sf-views button:last-child { border-radius: 0 8px 8px 0; }"
     /* the pen after the name, and the check and cross while renaming */
     ".sf-name-button { min-width: 22px; min-height: 22px; padding: 0; border: none;"
-    "  box-shadow: none; background: none; border-radius: 5px; color: #8a8a88; }"
-    ".sf-name-button:hover { background: #363636; color: #ffffff; }"
-    ".sf-name-edit { font-weight: bold; font-size: 10.5pt; color: #ffffff; background: #1e1e1e;"
-    "  padding: 2px 8px; border-radius: 5px; min-height: 0; caret-color: #ffffff; }"
-    ".sf-name-edit.error { background: #5a1e22; transition: background 150ms; }"
-    ".sf-name-edit selection { background: #3d5a80; color: #ffffff; }"
-    ".sf-confirm { color: #dcdcda; font-size: 9pt; margin-right: 4px; }"
+    "  box-shadow: none; background: none; border-radius: 5px; color: var(--st-text-muted); }"
+    ".sf-name-button:hover { background: var(--st-button-hover); color: var(--st-text-strong); }"
+    ".sf-name-edit { font-weight: bold; font-size: var(--st-size-title); color: var(--st-text-strong);"
+    "  background: var(--st-field); padding: 2px 8px; border-radius: 5px; min-height: 0;"
+    "  caret-color: var(--st-text-strong); }"
+    ".sf-name-edit.error { background: var(--st-error-bg); transition: background 150ms; }"
+    ".sf-name-edit selection { background: var(--st-selection); color: var(--st-text-strong); }"
+    ".sf-confirm { color: var(--st-text-body); font-size: var(--st-size-label); margin-right: 4px; }"
     /* the permission buttons: one letter each, blue when on */
     ".sf-perm-bit { min-width: 10px; min-height: 0; padding: 0 2px; border: none; box-shadow: none;"
-    "  border-radius: 3px; background: #2a2a2a; color: #6e6e6c; font-family: monospace; font-size: 8pt; }"
-    ".sf-perm-bit:hover { background: #363636; color: #eeeeec; }"
-    ".sf-perm-bit.sf-on { background: #2f6db0; color: #ffffff; }"
-    ".sf-perm-bit.sf-on:hover { background: #3a7cc2; }"
+    "  border-radius: 3px; background: var(--st-button); color: var(--st-text-faint);"
+    "  font-family: var(--st-font-mono); font-size: var(--st-size-xsmall); }"
+    ".sf-perm-bit:hover { background: var(--st-button-hover); color: var(--st-text); }"
+    ".sf-perm-bit.sf-on { background: var(--st-accent); color: var(--st-accent-text); }"
+    ".sf-perm-bit.sf-on:hover { background: var(--st-accent-hover); }"
     /* Delete: quiet until hovered, then the close button's red */
-    ".sf-delete { min-height: 0; min-width: 0; padding: 3px 12px; font-size: 8.5pt; border: none; box-shadow: none;"
-    "  border-radius: 8px; background: #2e2e2e; color: #a8a8a6; }"
-    ".sf-delete:hover { background: #c01c28; color: #ffffff; }"
+    ".sf-delete { min-height: 0; min-width: 0; padding: 3px 12px; font-size: var(--st-size-small); border: none;"
+    "  box-shadow: none; border-radius: 8px; background: var(--st-button); color: var(--st-text-dim); }"
+    ".sf-delete:hover { background: var(--st-danger); color: var(--st-danger-fill-text); }"
     /* Open: the folders' blue, a pill like the view tabs */
-    ".sf-open { min-height: 0; min-width: 0; padding: 3px 12px; font-size: 8.5pt; border: none; box-shadow: none;"
-    "  border-radius: 8px; background: #2f6db0; color: #ffffff; }"
-    ".sf-open:hover { background: #3a7cc2; }"
+    ".sf-open { min-height: 0; min-width: 0; padding: 3px 12px; font-size: var(--st-size-small); border: none;"
+    "  box-shadow: none; border-radius: 8px; background: var(--st-accent); color: var(--st-accent-text); }"
+    ".sf-open:hover { background: var(--st-accent-hover); }"
     /* the Application fact: a drop-down that reads like the other values */
     ".sf-app > button { min-height: 0; padding: 1px 6px; margin-left: -6px; border: none;"
-    "  box-shadow: none; background: none; color: #dcdcda; font-size: 9pt; }"
-    ".sf-app > button:hover, .sf-app > button:checked { background: #363636; }"
-    ".sf-app popover contents { background: #262626; }"
-    ".sf-app popover label { font-size: 9pt; color: #dcdcda; }"
-    ".sf-name { font-weight: bold; font-size: 10.5pt; color: #ffffff; }"
-    ".sf-key { color: #8a8a88; font-size: 9pt; }"
-    ".sf-val { color: #dcdcda; font-size: 9pt; }"
+    "  box-shadow: none; background: none; color: var(--st-text-body); font-size: var(--st-size-label); }"
+    ".sf-app > button:hover, .sf-app > button:checked { background: var(--st-button-hover); }"
+    ".sf-app popover contents { background: var(--st-popover); }"
+    ".sf-app popover label { font-size: var(--st-size-label); color: var(--st-text-body); }"
+    ".sf-name { font-weight: bold; font-size: var(--st-size-title); color: var(--st-text-strong); }"
+    ".sf-key { color: var(--st-text-muted); font-size: var(--st-size-label); }"
+    ".sf-val { color: var(--st-text-body); font-size: var(--st-size-label); }"
     /* file operation progress */
-    ".sf-jobs { background: #262626; box-shadow: inset 0 1px #161616; }"
-    ".sf-job { padding: 6px 8px 6px 14px; font-size: 9pt; color: #cfcfcd; }"
-    ".sf-job-error { color: #f08a8a; }"
-    ".sf-job-button { min-width: 24px; min-height: 24px; padding: 0; color: #a8a8a6; }"
-    ".sf-job-button:hover { color: #ffffff; }"
+    ".sf-jobs { background: var(--st-popover); box-shadow: inset 0 1px var(--st-menu-border); }"
+    ".sf-job { padding: 6px 8px 6px 14px; font-size: var(--st-size-label); color: var(--st-text-body); }"
+    ".sf-job-error { color: var(--st-error-text); }"
+    ".sf-job-button { min-width: 24px; min-height: 24px; padding: 0; color: var(--st-text-dim); }"
+    ".sf-job-button:hover { color: var(--st-text-strong); }"
     /* dialogs */
-    ".sf-dlg-heading { font-weight: bold; font-size: 11pt; }"
-    ".sf-dlg-text { color: #bdbdbb; }"
-    ".sf-dlg-error { color: #f08a8a; }";
+    ".sf-dlg-heading { font-weight: bold; font-size: var(--st-size-large); }"
+    ".sf-dlg-text { color: var(--st-text-dim); }"
+    ".sf-dlg-error { color: var(--st-error-text); }";
 
 static void load_css(void)
 {
@@ -7315,7 +7449,9 @@ static void load_css(void)
     if (loaded)
         return;
     loaded = TRUE;
-    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", TRUE, NULL);
+    /* with the library, it sets GTK's light or dark to match the theme */
+    if (!stack_theme_client_init(on_theme_changed, NULL))
+        g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", TRUE, NULL);
     GtkCssProvider *provider = gtk_css_provider_new();
     gtk_css_provider_load_from_string(provider, css);
     gtk_style_context_add_provider_for_display(

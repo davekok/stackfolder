@@ -81,7 +81,20 @@ the same folder makes a "(copy)" right away. There is no trash: Delete removes
 files for good, after confirming once.
 
 Bar, pane and column widths, sorting and whether hidden files are shown are
-kept in `~/.config/stackfolder/settings.ini`.
+kept in `~/.stack/stackfolder/settings.ini`. Up to 0.4.4 they were in
+`~/.config/stackfolder/settings.ini`; StackFolder moves that file on its
+first start, unless the new one already exists (then the old one is left
+alone and no longer read).
+
+## Theme
+
+When the stack-theme library is installed, StackFolder takes its colours
+from the selected Stack theme (`~/.stack/themes/default.stack-theme`) and
+follows it while running: the red of the folder icons is the theme's
+`folder-mark`, and GTK's own widgets switch between light and dark with it. stack-theme is optional, at build
+time and at run time: without `libstacktheme.so.0` StackFolder looks as it
+always has, in the built-in Stack Dark colours. The two headers in
+`client/` come from stack-theme and are kept as they are there.
 
 ## Build
 

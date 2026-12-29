@@ -1,7 +1,7 @@
 PKGS    = gtk4 gtksourceview-5
 PREFIX ?= $(HOME)/.local
 APP_ID  = nl.davekok.StackFolder
-VERSION = 0.4.4
+VERSION = 0.4.5
 # sizes that get the simpler two-row icon instead of the scalable one
 SMALL_ICONS = 16 24 32 48
 
@@ -9,7 +9,7 @@ CFLAGS ?= -O2 -g
 CFLAGS += -Wall -Wextra -DVERSION=\"$(VERSION)\" $(shell pkg-config --cflags $(PKGS))
 LDLIBS += $(shell pkg-config --libs $(PKGS)) -lm
 
-stackfolder: main.c Makefile
+stackfolder: main.c client/stack-theme-client.h client/stack-theme-defaults.h Makefile
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $< $(LDFLAGS) $(LDLIBS)
 
 # The desktop file must be named after the app ID: on Wayland, panels and

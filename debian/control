@@ -12,6 +12,7 @@ Rules-Requires-Root: no
 Package: stackfolder
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: stack-theme
 Description: file manager with vertical tabs
  StackFolder is a small GTK 4 file manager. Tabs for places and folders sit
  in a vertical strip on the left, next to a list of the folder and a pane
