@@ -93,12 +93,13 @@ from the selected Stack theme (`~/.stack/themes/default.stack-theme`) and
 follows it while running: the red of the folder icons is the theme's
 `folder-mark`, and GTK's own widgets switch between light and dark with it. stack-theme is optional, at build
 time and at run time: without `libstacktheme.so.0` StackFolder looks as it
-always has, in the built-in Stack Dark colours. The two headers in
-`client/` come from stack-theme and are kept as they are there.
+always has, in the built-in Stack Dark colours.
+[stack-ui](https://github.com/davekok/stack-ui), the library the Stack apps
+share, does the loading and the fallback.
 
 ## Build
 
-    su -c 'apt install build-essential pkg-config libgtk-4-dev libgtksourceview-5-dev'
+    su -c 'apt install build-essential pkg-config stack-ui-dev libgtk-4-dev libgtksourceview-5-dev'
     make
     ./stackfolder [FOLDER...]   # one tab each; a running StackFolder
                                 # opens them in its window

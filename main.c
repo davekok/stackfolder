@@ -22,11 +22,11 @@
 #include <pwd.h>
 #include <unistd.h>
 
-#include "client/stack-theme-client.h"
+#include <stack-ui.h>
 
 #define APP_ID "nl.davekok.StackFolder"
 #ifndef VERSION
-#define VERSION "0.4.5"   /* normally set by the Makefile */
+#define VERSION "0.4.6"   /* normally set by the Makefile */
 #endif
 #define MAX_BARS 2
 #define BAR_WIDTH_DEFAULT 200
@@ -402,7 +402,7 @@ static void sf_folder_icon_init(SfFolderIcon *self)
 /* Draw the icon in the theme's folder-mark, if that changed. */
 static void sf_folder_icon_render(SfFolderIcon *self)
 {
-    GdkRGBA c = stack_theme_client_rgba(STACK_THEME_FOLDER_MARK);
+    GdkRGBA c = stack_ui_theme_rgba(STACK_THEME_FOLDER_MARK);
     if (self->texture && gdk_rgba_equal(&c, &self->color))
         return;
     self->color = c;
@@ -7450,7 +7450,7 @@ static void load_css(void)
         return;
     loaded = TRUE;
     /* with the library, it sets GTK's light or dark to match the theme */
-    if (!stack_theme_client_init(on_theme_changed, NULL))
+    if (!stack_ui_theme_init(on_theme_changed, NULL))
         g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", TRUE, NULL);
     GtkCssProvider *provider = gtk_css_provider_new();
     gtk_css_provider_load_from_string(provider, css);

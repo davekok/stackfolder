@@ -1,3 +1,10 @@
+stackfolder (0.4.6) trixie; urgency=medium
+
+  * Use the stack-ui library for the theme and its built-in fallback, in
+    place of a copy of the stack-theme client header.
+
+ -- Dave Kok <email@davekok.nl>  Fri, 01 Jan 2027 15:43:43 +0100
+
 stackfolder (0.4.5) trixie; urgency=medium
 
   * Colours, including the red folder marks, come from the Stack theme
