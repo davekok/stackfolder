@@ -1,7 +1,7 @@
-PKGS    = stackui gtk4 gtksourceview-5
+PKGS    = 'stackui >= 0.2.0' gtk4 gtksourceview-5
 PREFIX ?= $(HOME)/.local
 APP_ID  = nl.davekok.StackFolder
-VERSION = 0.4.6
+VERSION = 0.4.7
 # sizes that get the simpler two-row icon instead of the scalable one
 SMALL_ICONS = 16 24 32 48
 

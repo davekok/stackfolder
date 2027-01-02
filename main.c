@@ -26,7 +26,7 @@
 
 #define APP_ID "nl.davekok.StackFolder"
 #ifndef VERSION
-#define VERSION "0.4.6"   /* normally set by the Makefile */
+#define VERSION "0.4.7"   /* normally set by the Makefile */
 #endif
 #define MAX_BARS 2
 #define BAR_WIDTH_DEFAULT 200
@@ -73,6 +73,8 @@ typedef struct {
     GtkWidget   *row;         /* NULL once the row is finalized */
     GtkWidget   *page;        /* NULL once the page is finalized */
     GtkWidget   *icon;        /* the tab's icon in the sidebar */
+    GtkWidget   *tile;        /* or, for a plain folder, a folder drawn with its number */
+    int          number;      /* that number (Alt+number goes there); 0 for none */
     GtkWidget   *page_stack;  /* "empty" or "browse" */
     GtkWidget   *browse;      /* bars | list | details; parent of the menu */
     GtkWidget   *menu;        /* right-click menu of the file list */
@@ -139,35 +141,19 @@ typedef struct {
 struct _SfWindow {
     GtkApplication *app;
     GtkWindow      *window;
-    GtkWidget      *sidebar;
+    GtkWidget      *sidebar;   /* stack-ui's tab bar */
     GtkWidget      *title_pad; /* holds Back, kept as wide as the sidebar */
     GtkWidget      *up;
-    GtkWidget      *titlebar;  /* ours, at the top of the window's content */
-    GtkWidget      *wbuttons;  /* minimize, maximize, close: hidden in full screen */
+    GtkWidget      *titlebar;  /* stack-ui's, at the top of the window's content */
     GtkWidget      *path_stack;/* "show" (label) or "edit" (text) */
     GtkWidget      *path_label;
     GtkWidget      *path_text;
     gboolean        editing;
     guint           error_id;
     GFilenameCompleter *completer;
-    GtkWidget      *max_glyph; /* maximize button glyph, redrawn on (un)maximize */
-    GtkListBox     *list;      /* tabs, top of the sidebar */
-    GtkListBox     *parked;    /* tabs parked at the bottom of the sidebar */
-    SfTab          *current;   /* selected tab (borrowed; NULL once it closes) */
-    gboolean        moving;    /* a row is being moved between or within the lists */
     gboolean        dying;     /* the window is being torn down */
-    GtkWidget      *sidebar_area; /* overlay over the sidebar's contents; takes drops */
-    GtkWidget      *drop_line; /* shows where a dragged tab will land */
-    GtkWidget      *add;       /* the + button */
+    gboolean        pins_ready; /* the pinned folders are in: saving is on */
     GtkStack       *stack;
-    GtkWidget      *menu;      /* right-click popover */
-    SfTab          *menu_tab;  /* tab the popover is for (borrowed) */
-    GtkWidget      *menu_top, *menu_up, *menu_down, *menu_bottom, *menu_park,
-                   *menu_unmount, *menu_close, *menu_sep1, *menu_sep2;
-    guint32         middle_time; /* time of the last middle-click a tab handled */
-    gint64          state_changed_at; /* last full screen / maximized switch */
-    GtkWidget      *hint_owner;/* widget whose hint shows on the right (compared only) */
-    GtkWidget      *hint_label;
     GVolumeMonitor *monitor;
     int             drag_width;/* width being resized when a drag began */
     double          drag_x0;   /* pointer x (window coordinates) when it began */
@@ -180,8 +166,6 @@ struct _SfWindow {
 };
 
 static SfWindow *window_new(GtkApplication *app);
-static GdkContentProvider *on_drag_prepare(GtkDragSource *src, double x, double y, SfTab *tab);
-static void on_drag_begin(GtkDragSource *src, GdkDrag *drag, SfTab *tab);
 static void tab_refresh(SfTab *tab, GFile *select);
 static void update_title(SfWindow *st);
 static void details_update(SfTab *tab);
@@ -197,7 +181,7 @@ static gboolean tab_can_up(SfTab *tab);
 static void bar_add_dnd(SfBar *bar);
 
 typedef enum {
-    GLYPH_MINIMIZE, GLYPH_MAXIMIZE, GLYPH_CLOSE, GLYPH_UP, GLYPH_PLUS, GLYPH_PEN, GLYPH_CHECK, GLYPH_COPY, GLYPH_SAVE
+    GLYPH_CLOSE, GLYPH_UP, GLYPH_PLUS, GLYPH_PEN, GLYPH_CHECK, GLYPH_COPY, GLYPH_SAVE
 } Glyph;
 static GtkWidget *glyph_new(Glyph glyph);
 static void actions_update(SfWindow *st);
@@ -205,7 +189,6 @@ static void list_try_select(SfTab *tab);
 static void list_select_soon(SfTab *tab, GFile *file);
 static void list_select_top(SfTab *tab);
 static void tab_apply_sort(SfTab *tab);
-static void tab_reinsert(SfTab *tab, GtkListBox *box, int pos);
 
 /* ------------------------------------------------------------------ */
 /* Settings                                                           */
@@ -738,70 +721,34 @@ static gboolean tab_live(SfTab *tab)
            !tab->win->dying;
 }
 
-static SfTab *tab_from_row(GtkListBoxRow *row)
-{
-    return row ? g_object_get_data(G_OBJECT(row), "sf-tab") : NULL;
-}
-
 static SfTab *current_tab(SfWindow *st)
 {
-    return tab_live(st->current) ? st->current : NULL;
-}
-
-static int box_count(GtkListBox *box)
-{
-    int n = 0;
-    while (gtk_list_box_get_row_at_index(box, n))
-        n++;
-    return n;
-}
-
-static int tab_count(SfWindow *st)
-{
-    return box_count(st->list) + box_count(st->parked);
-}
-
-/* The list a tab's row is in: the tabs at the top or the parked ones. */
-static GtkListBox *tab_box(SfTab *tab)
-{
-    return GTK_LIST_BOX(gtk_widget_get_parent(tab->row));
+    SfTab *tab = st->dying ? NULL : stack_ui_tabbar_get_current(st->sidebar);
+    return tab_live(tab) ? tab : NULL;
 }
 
 /* Tabs are numbered top to bottom: the top list, then the parked tabs. */
 static SfTab *tab_at(SfWindow *st, int idx)
 {
-    int top = box_count(st->list);
-    return idx < top ? tab_from_row(gtk_list_box_get_row_at_index(st->list, idx))
-                     : tab_from_row(gtk_list_box_get_row_at_index(st->parked, idx - top));
-}
-
-static int tab_index(SfTab *tab)
-{
-    SfWindow *st = tab->win;
-    GtkListBox *box = tab_box(tab);
-    int idx = gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(tab->row));
-    return box == st->parked ? box_count(st->list) + idx : idx;
+    return st->dying ? NULL : stack_ui_tabbar_get_nth(st->sidebar, idx);
 }
 
 /* Home and the file system root stay at the top: not moved, parked or closed. */
-static gboolean tab_pinned(SfTab *tab)
+static gboolean tab_required(SfTab *tab)
 {
     return tab->kind == TAB_HOME || tab->kind == TAB_ROOT;
 }
 
-static int pinned_count(SfWindow *st)
+/* those, and the folders the user pinned: not closed */
+static gboolean tab_pinned(SfTab *tab)
 {
-    int n = 0;
-    SfTab *t;
-    while ((t = tab_from_row(gtk_list_box_get_row_at_index(st->list, n))) && tab_pinned(t))
-        n++;
-    return n;
+    return tab_required(tab) || stack_ui_tabbar_is_pinned(tab->win->sidebar, tab);
 }
 
 static void select_tab(SfTab *tab)
 {
     if (tab_live(tab))
-        gtk_list_box_select_row(tab_box(tab), GTK_LIST_BOX_ROW(tab->row));
+        stack_ui_tabbar_select(tab->win->sidebar, tab);
 }
 
 /* The folder the tab shows: the last one opened, else where it started. */
@@ -832,19 +779,17 @@ static GPtrArray *trail_copy(GPtrArray *trail)
  * side always shows the path.
  */
 
+/* the hint label is stack-ui's title bar's */
 static void hint_show(SfWindow *st, GtkWidget *owner, const char *text)
 {
-    st->hint_owner = owner;
-    gtk_label_set_text(GTK_LABEL(st->hint_label), text);
-    gtk_widget_set_visible(st->hint_label, TRUE);
+    if (st->titlebar && !st->dying)
+        stack_ui_titlebar_show_hint(st->titlebar, owner, text);
 }
 
 static void hint_hide(SfWindow *st, GtkWidget *owner)
 {
-    if (st->hint_owner != owner)
-        return;
-    st->hint_owner = NULL;
-    gtk_widget_set_visible(st->hint_label, FALSE);
+    if (st->titlebar && !st->dying)
+        stack_ui_titlebar_hide_hint(st->titlebar, owner);
 }
 
 static void on_hint_enter(GtkEventControllerMotion *c, double x, double y, SfWindow *st)
@@ -5935,9 +5880,8 @@ static void on_action(GSimpleAction *action, GVariant *param, SfWindow *st)
             } else {
                 /* new tabs go after the current one, in selection order */
                 SfTab *t = tab_new(st, TAB_FOLDER, f, NULL, NULL, FALSE);
-                if (after && tab_box(after) == st->list)
-                    tab_reinsert(t, st->list,
-                                 gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(after->row)) + 1);
+                if (after)
+                    stack_ui_tabbar_move_after(st->sidebar, t, after);
                 after = t;
                 if (!first)
                     first = t;
@@ -6054,96 +5998,23 @@ static void tab_close(SfTab *tab)
 {
     if (!tab_live(tab) || tab_pinned(tab))
         return;
-
     SfWindow *st = tab->win;
-    GtkListBox *box = tab_box(tab);
-    GtkListBox *other = box == st->list ? st->parked : st->list;
-    int idx = gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(tab->row));
-    gboolean was_selected = current_tab(st) == tab;
-    if (st->current == tab)
-        st->current = NULL;
-
-    if (st->menu_tab == tab) {
-        gtk_popover_popdown(GTK_POPOVER(st->menu));
-        st->menu_tab = NULL;
-    }
     hint_hide(st, tab->row);
     if (st->spring_tab == tab)
         spring_cancel(st);
-
     if (tab->detail_cancel)
         g_cancellable_cancel(tab->detail_cancel);
     g_signal_handlers_disconnect_by_data(tab->selection, tab);
     g_signal_handlers_disconnect_by_data(tab->sorted, tab);
     g_signal_handlers_disconnect_by_data(tab->dirlist, tab);
     gtk_stack_remove(st->stack, tab->page);
-    gtk_list_box_remove(box, tab->row);  /* tab may be freed after this */
-
-    /* the neighbour in the same list, else the nearest tab in the other one */
-    GtkListBoxRow *next = gtk_list_box_get_row_at_index(box, idx);
-    if (!next && idx > 0)
-        next = gtk_list_box_get_row_at_index(box, idx - 1);
-    if (!next)
-        next = gtk_list_box_get_row_at_index(other, other == st->list ? box_count(other) - 1 : 0);
-    if (!next) {
+    /* selects the neighbour; tab may be freed after this */
+    if (!stack_ui_tabbar_remove(st->sidebar, tab))
         gtk_window_destroy(st->window);
-        return;
-    }
-    if (was_selected || !current_tab(st))
-        select_tab(tab_from_row(next));
-}
-
-/* Move a tab's row to position pos (-1: the end) of box, keeping it selected. */
-static void tab_reinsert(SfTab *tab, GtkListBox *box, int pos)
-{
-    SfWindow *st = tab->win;
-    gboolean was_selected = current_tab(st) == tab;
-    GtkWidget *row = g_object_ref(tab->row);
-    if (box == st->list && pos != -1)
-        pos = MAX(pos, pinned_count(st) - (tab_box(tab) == st->list && tab_pinned(tab) ? 1 : 0));
-    st->moving = TRUE;
-    gtk_list_box_remove(tab_box(tab), row);
-    gtk_list_box_insert(box, row, pos);
-    st->moving = FALSE;
-    if (was_selected)
-        select_tab(tab);
-    g_object_unref(row);
-}
-
-static void tab_move(SfTab *tab, int delta)
-{
-    if (!tab_live(tab) || tab_pinned(tab))
-        return;
-    GtkListBox *box = tab_box(tab);
-    int target = gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(tab->row)) + delta;
-    int first = box == tab->win->list ? pinned_count(tab->win) : 0;
-    if (target < first || target >= box_count(box))
-        return;
-    tab_reinsert(tab, box, target);
-}
-
-/*
- * Middle-click parks a tab at the bottom of the sidebar, below the
- * others already parked there; doing it again on a parked tab puts it back
- * at the end of the tabs at the top.
- */
-static void tab_toggle_parked(SfTab *tab)
-{
-    if (!tab_live(tab) || tab_pinned(tab))
-        return;
-    SfWindow *st = tab->win;
-    tab_reinsert(tab, tab_box(tab) == st->list ? st->parked : st->list, -1);
 }
 
 /* ------------------------------------------------------------------ */
-/* Right-click menu                                                   */
-
-/* Move a tab to the top (0) or bottom (-1) of its own group. */
-static void tab_move_to(SfTab *tab, int pos)
-{
-    if (tab_live(tab) && !tab_pinned(tab))
-        tab_reinsert(tab, tab_box(tab), pos);
-}
+/* The tab's menu: stack-ui's moves, Park and Close, and ours          */
 
 static void on_unmounted(GObject *source, GAsyncResult *res, gpointer data)
 {
@@ -6173,120 +6044,130 @@ static void tab_unmount(SfTab *tab)
     g_object_unref(op);
 }
 
-#define MENU_ACTION(name, call) \
-    static void name(GtkButton *b, SfWindow *st) \
-    { \
-        (void)b; \
-        SfTab *tab = st->menu_tab;  /* popdown clears menu_tab */ \
-        gtk_popover_popdown(GTK_POPOVER(st->menu)); \
-        call; \
-    }
-
-MENU_ACTION(on_menu_top,     tab_move_to(tab, 0))
-MENU_ACTION(on_menu_up,      tab_move(tab, -1))
-MENU_ACTION(on_menu_down,    tab_move(tab, +1))
-MENU_ACTION(on_menu_bottom,  tab_move_to(tab, -1))
-MENU_ACTION(on_menu_park,    tab_toggle_parked(tab))
-MENU_ACTION(on_menu_reset,   tab_reset(tab))
-MENU_ACTION(on_menu_unmount, tab_unmount(tab))
-MENU_ACTION(on_menu_close,   tab_close(tab))
-
-static void on_menu_closed(GtkPopover *popover, SfWindow *st)
+static void on_tab_menu(gpointer data, GMenu *section, gpointer user)
 {
-    (void)popover;
-    st->menu_tab = NULL;
+    (void)user;
+    SfTab *tab = data;
+    g_menu_append(section, "Back to start", "tab.reset");
+    if (tab->mount)
+        g_menu_append(section, g_mount_can_eject(tab->mount) ? "Eject" : "Unmount", "tab.unmount");
 }
 
-static GtkWidget *menu_item(const char *label, GCallback cb, SfWindow *st)
-{
-    GtkWidget *b = gtk_button_new_with_label(label);
-    gtk_widget_add_css_class(b, "flat");
-    gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b))), 0.0f);
-    g_signal_connect(b, "clicked", cb, st);
-    return b;
-}
-
-static void build_menu(SfWindow *st)
-{
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    st->menu_top     = menu_item("Move to top", G_CALLBACK(on_menu_top), st);
-    st->menu_up      = menu_item("Move up", G_CALLBACK(on_menu_up), st);
-    st->menu_down    = menu_item("Move down", G_CALLBACK(on_menu_down), st);
-    st->menu_bottom  = menu_item("Move to bottom", G_CALLBACK(on_menu_bottom), st);
-    st->menu_park    = menu_item("Park", G_CALLBACK(on_menu_park), st);
-    st->menu_unmount = menu_item("Unmount", G_CALLBACK(on_menu_unmount), st);
-    st->menu_close   = menu_item("Close tab", G_CALLBACK(on_menu_close), st);
-    st->menu_sep1    = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
-    st->menu_sep2    = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_box_append(GTK_BOX(box), st->menu_top);
-    gtk_box_append(GTK_BOX(box), st->menu_up);
-    gtk_box_append(GTK_BOX(box), st->menu_down);
-    gtk_box_append(GTK_BOX(box), st->menu_bottom);
-    gtk_box_append(GTK_BOX(box), st->menu_sep1);
-    gtk_box_append(GTK_BOX(box), st->menu_park);
-    gtk_box_append(GTK_BOX(box), menu_item("Back to start", G_CALLBACK(on_menu_reset), st));
-    gtk_box_append(GTK_BOX(box), st->menu_unmount);
-    gtk_box_append(GTK_BOX(box), st->menu_sep2);
-    gtk_box_append(GTK_BOX(box), st->menu_close);
-
-    st->menu = gtk_popover_new();
-    gtk_popover_set_child(GTK_POPOVER(st->menu), box);
-    gtk_popover_set_has_arrow(GTK_POPOVER(st->menu), FALSE);
-    gtk_popover_set_position(GTK_POPOVER(st->menu), GTK_POS_RIGHT);
-    gtk_widget_set_parent(st->menu, st->sidebar);  /* GtkBox unparents it on dispose */
-    g_signal_connect(st->menu, "closed", G_CALLBACK(on_menu_closed), st);
-}
-
-static void show_menu(SfTab *tab)
-{
-    SfWindow *st = tab->win;
-    graphene_rect_t bounds;
-    if (!gtk_widget_compute_bounds(tab->row, st->sidebar, &bounds))
-        return;
-    GdkRectangle r = {
-        (int)bounds.origin.x, (int)bounds.origin.y,
-        (int)bounds.size.width, (int)bounds.size.height,
-    };
-    st->menu_tab = tab;
-
-    /* only offer the moves that do something, within the tab's own group */
-    GtkListBox *box = tab_box(tab);
-    int idx = gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(tab->row));
-    int last = box_count(box) - 1;
-    int first = box == st->list ? pinned_count(st) : 0;
-    gboolean movable = !tab_pinned(tab);  /* home and root: only Back to start */
-    GtkWidget *movers[] = { st->menu_top, st->menu_up, st->menu_down, st->menu_bottom,
-                            st->menu_sep1, st->menu_park, st->menu_sep2, st->menu_close };
-    for (gsize i = 0; i < G_N_ELEMENTS(movers); i++)
-        gtk_widget_set_visible(movers[i], movable);
-    gtk_widget_set_sensitive(st->menu_top, idx > first);
-    gtk_widget_set_sensitive(st->menu_up, idx > first);
-    gtk_widget_set_sensitive(st->menu_down, idx < last);
-    gtk_widget_set_sensitive(st->menu_bottom, idx < last);
-    gtk_button_set_label(GTK_BUTTON(st->menu_park), box == st->parked ? "Unpark" : "Park");
-    gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(st->menu_park))), 0.0f);
-    gtk_widget_set_visible(st->menu_unmount, tab->mount != NULL);
-    gtk_widget_set_visible(st->menu_sep2, movable || tab->mount);
-    if (tab->mount) {
-        gtk_button_set_label(GTK_BUTTON(st->menu_unmount),
-                             g_mount_can_eject(tab->mount) ? "Eject" : "Unmount");
-        gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(st->menu_unmount))), 0.0f);
-    }
-
-    gtk_popover_set_pointing_to(GTK_POPOVER(st->menu), &r);
-    gtk_popover_popup(GTK_POPOVER(st->menu));
-}
+static void on_tab_reset(gpointer tab, gpointer user)   { (void)user; tab_reset(tab); }
+static void on_tab_unmount(gpointer tab, gpointer user) { (void)user; tab_unmount(tab); }
 
 /* ------------------------------------------------------------------ */
 /* Creating tabs                                                      */
 
+/* The folder tab numbered number (1, 2, …), wherever it sits in the bar */
+static SfTab *tab_numbered(SfWindow *st, int number)
+{
+    for (int i = 0; ; i++) {
+        SfTab *tab = stack_ui_tabbar_get_nth(st->sidebar, i);
+        if (!tab || tab->number == number)
+            return tab;
+    }
+}
+
+/* Special folders have their own icon, and no number */
+static const char *special_folder_icon(GFile *dir)
+{
+    static const struct { GUserDirectory dir; const char *icon; } xdg[] = {
+        { G_USER_DIRECTORY_DESKTOP,      "user-desktop-symbolic" },
+        { G_USER_DIRECTORY_DOCUMENTS,    "folder-documents-symbolic" },
+        { G_USER_DIRECTORY_DOWNLOAD,     "folder-download-symbolic" },
+        { G_USER_DIRECTORY_MUSIC,        "folder-music-symbolic" },
+        { G_USER_DIRECTORY_PICTURES,     "folder-pictures-symbolic" },
+        { G_USER_DIRECTORY_PUBLIC_SHARE, "folder-publicshare-symbolic" },
+        { G_USER_DIRECTORY_TEMPLATES,    "folder-templates-symbolic" },
+        { G_USER_DIRECTORY_VIDEOS,       "folder-videos-symbolic" },
+    };
+    char *path = dir ? g_file_get_path(dir) : NULL;
+    if (!path)
+        return NULL;
+    const char *icon = NULL;
+    for (gsize i = 0; !icon && i < G_N_ELEMENTS(xdg); i++) {
+        const char *d = g_get_user_special_dir(xdg[i].dir);
+        /* an unset one is home itself */
+        if (d && g_strcmp0(d, g_get_home_dir()) != 0 && g_str_equal(path, d))
+            icon = xdg[i].icon;
+    }
+    if (!icon && (g_str_equal(path, "/mnt") || g_str_equal(path, "/media")))
+        icon = "drive-removable-media-symbolic";
+    g_free(path);
+    return icon;
+}
+
+/*
+ * A plain folder tab's tile: a folder outline with the tab's number inside,
+ * in the row's text colour.
+ */
+static void tile_draw(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer data)
+{
+    SfTab *tab = data;
+    GdkRGBA color;
+    gtk_widget_get_color(GTK_WIDGET(area), &color);
+    gdk_cairo_set_source_rgba(cr, &color);
+
+    /* folder: a body with a tab on its top left */
+    const double fw = 22, fh = 16, r = 2.5, tw = 8, th = 2.5;
+    const double x = (w - fw) / 2.0, y = (h - fh) / 2.0 + th / 2.0;
+    cairo_set_line_width(cr, 1.5);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_move_to(cr, x + r, y - th);
+    cairo_line_to(cr, x + tw, y - th);
+    cairo_line_to(cr, x + tw + th, y);
+    cairo_arc(cr, x + fw - r, y + r,      r, -G_PI / 2, 0);
+    cairo_arc(cr, x + fw - r, y + fh - r, r, 0, G_PI / 2);
+    cairo_arc(cr, x + r,      y + fh - r, r, G_PI / 2, G_PI);
+    cairo_arc(cr, x + r,      y - th + r, r, G_PI, 3 * G_PI / 2);
+    cairo_close_path(cr);
+    cairo_stroke(cr);
+
+    if (tab->number <= 0)
+        return;
+    char num[8];
+    g_snprintf(num, sizeof num, "%d", tab->number);
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *font = pango_font_description_new();
+    const char *family = stack_ui_theme_font_family(STACK_THEME_FONT_UI);
+    pango_font_description_set_family(font, family && *family ? family : "Sans");
+    pango_font_description_set_weight(font, PANGO_WEIGHT_BOLD);
+    pango_font_description_set_absolute_size(font, (tab->number < 10 ? 10 : 7.5) * PANGO_SCALE);
+    pango_layout_set_font_description(layout, font);
+    pango_layout_set_text(layout, num, -1);
+    PangoRectangle ink;
+    pango_layout_get_pixel_extents(layout, &ink, NULL);
+    cairo_move_to(cr, x + (fw - ink.width) / 2.0 - ink.x, y + (fh - ink.height) / 2.0 - ink.y);
+    pango_cairo_show_layout(cr, layout);
+    pango_font_description_free(font);
+    g_object_unref(layout);
+}
+
 static void tab_set_icon(SfTab *tab)
 {
+    const char *special = tab->kind == TAB_FOLDER ? special_folder_icon(tab->root) : NULL;
+    gboolean numbered = tab->kind == TAB_FOLDER && !special;
+    if (numbered && !tab->number) {
+        /* the lowest number no other folder tab shows */
+        int n = 1;
+        while (tab_numbered(tab->win, n))
+            n++;
+        tab->number = n;
+    } else if (!numbered) {
+        tab->number = 0;
+    }
+    gtk_widget_set_visible(tab->tile, numbered);
+    gtk_widget_set_visible(tab->icon, !numbered);
+    gtk_widget_queue_draw(tab->tile);
+    if (numbered)
+        return;
+
     switch (tab->kind) {
     case TAB_EMPTY:  set_icon(tab->icon, "folder-new-symbolic"); break;
     case TAB_HOME:   set_icon(tab->icon, "user-home-symbolic"); break;
     case TAB_ROOT:   set_icon(tab->icon, "drive-harddisk-system-symbolic"); break;
-    case TAB_FOLDER: set_icon(tab->icon, "folder-symbolic"); break;
+    case TAB_FOLDER: set_icon(tab->icon, special); break;
     case TAB_MEDIA: {
         GIcon *icon = tab->mount ? g_mount_get_symbolic_icon(tab->mount) : NULL;
         if (icon) {
@@ -6305,22 +6186,9 @@ static void on_row_click(GtkGestureClick *gesture, int n_press, double x, double
     (void)x; (void)y;
     if (!tab_live(tab))
         return;
-    guint button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
-    if (button == GDK_BUTTON_PRIMARY && n_press == 2) {
+    (void)gesture;
+    if (n_press == 2)      /* double-click: back to where it started */
         tab_reset(tab);
-    } else if (button == GDK_BUTTON_MIDDLE) {
-        /* tell the sidebar's own middle-click handler to leave this one alone */
-        tab->win->middle_time =
-            gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(gesture));
-        GdkModifierType mods =
-            gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
-        if (mods & GDK_SHIFT_MASK)
-            tab_close(tab);
-        else
-            tab_toggle_parked(tab);
-    } else if (button == GDK_BUTTON_SECONDARY) {
-        show_menu(tab);
-    }
 }
 
 static GtkWidget *empty_page_new(void)
@@ -6393,11 +6261,21 @@ static SfTab *tab_new(SfWindow *st, TabKind kind, GFile *root, const char *name,
     tab->icon = gtk_image_new();
     gtk_image_set_pixel_size(GTK_IMAGE(tab->icon), 18);
     gtk_widget_set_halign(tab->icon, GTK_ALIGN_CENTER);
+    tab->tile = gtk_drawing_area_new();
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(tab->tile), 24);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(tab->tile), 18);
+    gtk_widget_set_halign(tab->tile, GTK_ALIGN_CENTER);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(tab->tile), tile_draw, tab, NULL);
+    GtkWidget *face = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_halign(face, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(face), tab->icon);
+    gtk_box_append(GTK_BOX(face), tab->tile);
     tab_set_icon(tab);
 
-    tab->row = gtk_list_box_row_new();
-    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(tab->row), tab->icon);
-    gtk_widget_set_focusable(tab->row, FALSE);
+    /* right after the current tab (below home and root), or at the end */
+    tab->row = stack_ui_tabbar_insert(st->sidebar, tab, face,
+                                      (tab_required(tab) ? STACK_UI_TAB_REQUIRED : 0) |
+                                      (at_end ? STACK_UI_TAB_AT_END : 0));
     g_object_set_data_full(G_OBJECT(tab->row), "sf-tab", tab, tab_row_gone);  /* first ref */
 
     GtkEventController *motion = gtk_event_controller_motion_new();
@@ -6405,14 +6283,7 @@ static SfTab *tab_new(SfWindow *st, TabKind kind, GFile *root, const char *name,
     g_signal_connect(motion, "leave", G_CALLBACK(on_tab_leave), tab);
     gtk_widget_add_controller(tab->row, motion);
 
-    GtkDragSource *drag = gtk_drag_source_new();
-    gtk_drag_source_set_actions(drag, GDK_ACTION_MOVE);
-    g_signal_connect(drag, "prepare", G_CALLBACK(on_drag_prepare), tab);
-    g_signal_connect(drag, "drag-begin", G_CALLBACK(on_drag_begin), tab);
-    gtk_widget_add_controller(tab->row, GTK_EVENT_CONTROLLER(drag));
-
-    GtkGesture *click = gtk_gesture_click_new();
-    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0);  /* any button */
+    GtkGesture *click = gtk_gesture_click_new();   /* the primary button: double-click */
     g_signal_connect(click, "pressed", G_CALLBACK(on_row_click), tab);
     gtk_widget_add_controller(tab->row, GTK_EVENT_CONTROLLER(click));
 
@@ -6422,14 +6293,6 @@ static SfTab *tab_new(SfWindow *st, TabKind kind, GFile *root, const char *name,
     g_signal_connect(files, "leave", G_CALLBACK(on_tab_drop_leave), tab);
     g_signal_connect(files, "drop", G_CALLBACK(on_tab_drop), tab);
     gtk_widget_add_controller(tab->row, GTK_EVENT_CONTROLLER(files));
-
-    /* right after the current tab (below home and root); always in the top list */
-    SfTab *cur = current_tab(st);
-    int pos = !at_end && cur && tab_box(cur) == st->list
-            ? gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(cur->row)) + 1 : -1;
-    if (pos != -1)
-        pos = MAX(pos, pinned_count(st));
-    gtk_list_box_insert(st->list, tab->row, pos);
 
     tab_refresh(tab, NULL);
     return tab;
@@ -6501,6 +6364,102 @@ static void on_mount_changed(GVolumeMonitor *m, GMount *mount, SfWindow *st)
         add_mount_tab(st, mount);
 }
 
+/* ------------------------------------------------------------------ */
+/* Pinned folders                                                     */
+
+/*
+ * ~/.stack/stackfolder/pinned: the folders the user pinned, one URI per
+ * line, in the order of their tabs. Each opens as a tab below home and the
+ * file system at the start, where Back to start goes.
+ */
+static char *pins_path(void)
+{
+    char *dir = stack_dir();
+    char *path = g_build_filename(dir, "stackfolder", "pinned", NULL);
+    g_free(dir);
+    return path;
+}
+
+static char *pins_saved;   /* what the file holds, as far as we know */
+
+static char *pins_text(SfWindow *st)
+{
+    GString *s = g_string_new(NULL);
+    for (int i = 0; i < stack_ui_tabbar_get_n_tabs(st->sidebar); i++) {
+        SfTab *t = stack_ui_tabbar_get_nth(st->sidebar, i);
+        if (!t || tab_required(t) || !t->root || !stack_ui_tabbar_is_pinned(st->sidebar, t))
+            continue;
+        char *uri = g_file_get_uri(t->root);
+        g_string_append(s, uri);
+        g_string_append_c(s, '\n');
+        g_free(uri);
+    }
+    return g_string_free(s, FALSE);
+}
+
+static void pins_save(SfWindow *st)
+{
+    if (st->dying || !st->pins_ready)
+        return;
+    char *text = pins_text(st);
+    if (g_strcmp0(text, pins_saved) == 0) {
+        g_free(text);
+        return;
+    }
+    char *path = pins_path(), *dir = g_path_get_dirname(path);
+    GError *err = NULL;
+    g_mkdir_with_parents(dir, 0700);
+    if (!g_file_set_contents(path, text, -1, &err)) {
+        g_warning("%s: %s", path, err->message);
+        g_error_free(err);
+    }
+    g_free(pins_saved);
+    pins_saved = text;
+    g_free(dir);
+    g_free(path);
+}
+
+static void pins_load(SfWindow *st)
+{
+    char *path = pins_path(), *data = NULL;
+    if (g_file_get_contents(path, &data, NULL, NULL)) {
+        char **lines = g_strsplit(data, "\n", -1);
+        for (char **l = lines; *l; l++) {
+            if (!**l)
+                continue;
+            GFile *f = g_file_new_for_uri(*l);
+            SfTab *tab = tab_new(st, TAB_FOLDER, f, NULL, NULL, TRUE);
+            stack_ui_tabbar_set_pinned(st->sidebar, tab, TRUE);
+            g_object_unref(f);
+        }
+        g_strfreev(lines);
+    }
+    g_free(pins_saved);
+    pins_saved = data ? data : g_strdup("");
+    st->pins_ready = TRUE;
+    g_free(path);
+}
+
+static void on_tab_pinned(gpointer tab, gboolean pinned, gpointer user)
+{
+    (void)tab; (void)pinned;
+    pins_save(user);
+}
+
+/* the tabs' order changed: the pins' order may have */
+static void on_tabs_moved(gpointer user)
+{
+    pins_save(user);
+}
+
+/* a folder tab: not an empty one, nor a mounted volume's (it comes and goes) */
+static gboolean on_can_pin(gpointer data, gpointer user)
+{
+    (void)user;
+    SfTab *tab = data;
+    return tab_live(tab) && tab->kind == TAB_FOLDER && tab->root;
+}
+
 static void add_default_tabs(SfWindow *st)
 {
     GFile *home = g_file_new_for_path(g_get_home_dir());
@@ -6509,6 +6468,7 @@ static void add_default_tabs(SfWindow *st)
     tab_new(st, TAB_ROOT, root, "File system", NULL, TRUE);
     g_object_unref(home);
     g_object_unref(root);
+    pins_load(st);
 
     GList *mounts = g_volume_monitor_get_mounts(st->monitor);
     for (GList *l = mounts; l; l = l->next)
@@ -6517,145 +6477,7 @@ static void add_default_tabs(SfWindow *st)
 }
 
 /* ------------------------------------------------------------------ */
-/* Dragging tab icons                                                 */
-
-/*
- * A tab icon can be dragged to a new place: between other icons in either
- * group, or into the empty space at the bottom to park it. The drag starts
- * only after the pointer has moved a few pixels, so clicks work as before.
- */
-
-static GdkContentProvider *on_drag_prepare(GtkDragSource *src, double x, double y, SfTab *tab)
-{
-    (void)src; (void)x; (void)y;
-    if (!tab_live(tab) || tab_pinned(tab))
-        return NULL;
-    return gdk_content_provider_new_typed(GTK_TYPE_LIST_BOX_ROW, tab->row);
-}
-
-static void on_drag_begin(GtkDragSource *src, GdkDrag *drag, SfTab *tab)
-{
-    (void)drag;
-    if (!tab_live(tab))
-        return;
-    GdkPaintable *icon = gtk_widget_paintable_new(tab->icon);
-    gtk_drag_source_set_icon(src, icon, 9, 9);
-    g_object_unref(icon);
-}
-
-/*
- * Where a drop at (x, y) in the sidebar area would put a tab: the list and
- * position, and the y of the line that shows it.
- */
-static void drop_spot(SfWindow *st, double x, double y,
-                      GtkListBox **box, int *pos, double *line_y)
-{
-    GtkWidget *area = st->sidebar_area;
-    graphene_rect_t b;
-    GtkWidget *hit = gtk_widget_pick(area, x, y, GTK_PICK_DEFAULT);
-    GtkWidget *row = hit ? gtk_widget_get_ancestor(hit, GTK_TYPE_LIST_BOX_ROW) : NULL;
-    if (row && gtk_widget_compute_bounds(row, area, &b)) {
-        gboolean after = y > b.origin.y + b.size.height / 2;
-        *box = GTK_LIST_BOX(gtk_widget_get_parent(row));
-        *pos = gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(row)) + (after ? 1 : 0);
-        *line_y = after ? b.origin.y + b.size.height + 1 : b.origin.y - 3;
-        return;
-    }
-
-    /* above the (centred) icons: first, after home and root */
-    GtkListBoxRow *top = gtk_list_box_get_row_at_index(st->list, 0);
-    if (top && gtk_widget_compute_bounds(GTK_WIDGET(top), area, &b) && y < b.origin.y) {
-        int first = pinned_count(st);
-        GtkListBoxRow *r = gtk_list_box_get_row_at_index(st->list, first);
-        GtkListBoxRow *prev = first ? gtk_list_box_get_row_at_index(st->list, first - 1) : NULL;
-        *box = st->list;
-        *pos = first;
-        if (r && gtk_widget_compute_bounds(GTK_WIDGET(r), area, &b))
-            *line_y = b.origin.y - 3;
-        else if (prev && gtk_widget_compute_bounds(GTK_WIDGET(prev), area, &b))
-            *line_y = b.origin.y + b.size.height + 1;
-        else
-            *line_y = y;
-        return;
-    }
-
-    /* not over an icon: at or above the + it goes to the end of the top list, */
-    double add_bottom = 0;
-    if (gtk_widget_compute_bounds(st->add, area, &b))
-        add_bottom = b.origin.y + b.size.height;
-    if (y <= add_bottom) {
-        int n = box_count(st->list);
-        *box = st->list;
-        *pos = -1;
-        *line_y = b.origin.y - 1;
-        GtkListBoxRow *last = n ? gtk_list_box_get_row_at_index(st->list, n - 1) : NULL;
-        if (last && gtk_widget_compute_bounds(GTK_WIDGET(last), area, &b))
-            *line_y = b.origin.y + b.size.height + 1;
-        return;
-    }
-    /* below it, it is parked: above the parked tabs, or after the last one */
-    *box = st->parked;
-    int n = box_count(st->parked);
-    GtkListBoxRow *first = n ? gtk_list_box_get_row_at_index(st->parked, 0) : NULL;
-    if (first && gtk_widget_compute_bounds(GTK_WIDGET(first), area, &b) && y < b.origin.y) {
-        *pos = 0;
-        *line_y = b.origin.y - 3;
-        return;
-    }
-    *pos = -1;
-    GtkListBoxRow *last = n ? gtk_list_box_get_row_at_index(st->parked, n - 1) : NULL;
-    if (last && gtk_widget_compute_bounds(GTK_WIDGET(last), area, &b))
-        *line_y = b.origin.y + b.size.height + 1;
-    else
-        *line_y = gtk_widget_get_height(area) - 6;
-}
-
-static GdkDragAction on_drop_motion(GtkDropTarget *target, double x, double y, SfWindow *st)
-{
-    (void)target;
-    GtkListBox *box;
-    int pos;
-    double line_y;
-    drop_spot(st, x, y, &box, &pos, &line_y);
-    gtk_widget_set_margin_top(st->drop_line, MAX(0, (int)line_y));
-    gtk_widget_set_visible(st->drop_line, TRUE);
-    return GDK_ACTION_MOVE;
-}
-
-static void on_drop_leave(GtkDropTarget *target, SfWindow *st)
-{
-    (void)target;
-    gtk_widget_set_visible(st->drop_line, FALSE);
-}
-
-static gboolean on_drop(GtkDropTarget *target, const GValue *value,
-                        double x, double y, SfWindow *st)
-{
-    (void)target;
-    gtk_widget_set_visible(st->drop_line, FALSE);
-    GtkWidget *row = g_value_get_object(value);
-    SfTab *tab = row ? tab_from_row(GTK_LIST_BOX_ROW(row)) : NULL;
-    if (!tab_live(tab) || tab->win != st)
-        return FALSE;
-
-    GtkListBox *box;
-    int pos;
-    double line_y;
-    drop_spot(st, x, y, &box, &pos, &line_y);
-    /* positions count the dragged row itself while it is still in place */
-    if (box == tab_box(tab) && pos != -1) {
-        int idx = gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(tab->row));
-        if (pos > idx)
-            pos--;
-        if (pos == idx)
-            return TRUE;
-    }
-    tab_reinsert(tab, box, pos);
-    return TRUE;
-}
-
-/* ------------------------------------------------------------------ */
-/* Sidebar                                                            */
+/* Sidebar: stack-ui's tab bar                                         */
 
 static void focus_content(SfWindow *st)
 {
@@ -6664,21 +6486,12 @@ static void focus_content(SfWindow *st)
         gtk_widget_grab_focus(GTK_WIDGET(tab->view));
 }
 
-/* The two lists share one selection: selecting a tab in one clears the other. */
-static void on_row_selected(GtkListBox *list, GtkListBoxRow *row, SfWindow *st)
+static void on_tab_selected(gpointer data, gpointer user)
 {
-    SfTab *tab = tab_from_row(row);
-    if (!tab_live(tab)) {
-        /* the selected tab was clicked away (Ctrl+click): select it again */
-        if (!row && !st->moving && st->current && tab_live(st->current) &&
-            tab_box(st->current) == list)
-            gtk_list_box_select_row(list, GTK_LIST_BOX_ROW(st->current->row));
+    SfTab *tab = data;
+    SfWindow *st = user;
+    if (!tab_live(tab))
         return;
-    }
-    if (st->current == tab)
-        return;
-    st->current = tab;
-    gtk_list_box_unselect_all(list == st->list ? st->parked : st->list);
     gtk_stack_set_visible_child(st->stack, tab->page);
     if (st->editing)
         path_edit_end(st);
@@ -6690,34 +6503,15 @@ static void on_row_selected(GtkListBox *list, GtkListBoxRow *row, SfWindow *st)
         path_edit_start(st);
 }
 
-static void on_add_clicked(GtkButton *button, SfWindow *st)
+static void on_tab_close(gpointer tab, gpointer user)
 {
-    (void)button;
-    tab_new_empty(st);
+    (void)user;
+    tab_close(tab);
 }
 
-/* Middle-click on the sidebar outside the tab icons opens a new tab. */
-static void on_sidebar_middle(GtkGestureClick *gesture, int n_press,
-                              double x, double y, SfWindow *st)
+static void on_tab_add(gpointer user)
 {
-    (void)n_press;
-    guint32 t = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(gesture));
-    if (t != 0 && t == st->middle_time)
-        return;  /* a tab icon got this click */
-    GtkWidget *hit = gtk_widget_pick(st->sidebar, x, y, GTK_PICK_DEFAULT);
-    if (hit && gtk_widget_get_ancestor(hit, GTK_TYPE_LIST_BOX_ROW))
-        return;
-    tab_new_empty(st);
-}
-
-static void select_relative(SfWindow *st, int delta)
-{
-    SfTab *cur = current_tab(st);
-    int n = tab_count(st);
-    if (!cur || n == 0)
-        return;
-    int idx = tab_index(cur);
-    select_tab(tab_at(st, ((idx + delta) % n + n) % n));
+    tab_new_empty(user);
 }
 
 /* ------------------------------------------------------------------ */
@@ -6871,10 +6665,10 @@ static void on_path_click(GtkGestureClick *g, int n, double x, double y, SfWindo
 SHORTCUT(sc_new_tab)    { UNUSED; tab_new_empty(data); return TRUE; }
 SHORTCUT(sc_close_tab)  { UNUSED; tab_close(current_tab(data)); return TRUE; }
 SHORTCUT(sc_close_win)  { UNUSED; gtk_window_close(((SfWindow *)data)->window); return TRUE; }
-SHORTCUT(sc_next_tab)   { UNUSED; select_relative(data, +1); return TRUE; }
-SHORTCUT(sc_prev_tab)   { UNUSED; select_relative(data, -1); return TRUE; }
-SHORTCUT(sc_move_down)  { UNUSED; tab_move(current_tab(data), +1); return TRUE; }
-SHORTCUT(sc_move_up)    { UNUSED; tab_move(current_tab(data), -1); return TRUE; }
+SHORTCUT(sc_next_tab)   { UNUSED; stack_ui_tabbar_select_relative(((SfWindow *)data)->sidebar, +1); return TRUE; }
+SHORTCUT(sc_prev_tab)   { UNUSED; stack_ui_tabbar_select_relative(((SfWindow *)data)->sidebar, -1); return TRUE; }
+SHORTCUT(sc_move_down)  { UNUSED; stack_ui_tabbar_move(((SfWindow *)data)->sidebar, current_tab(data), +1); return TRUE; }
+SHORTCUT(sc_move_up)    { UNUSED; stack_ui_tabbar_move(((SfWindow *)data)->sidebar, current_tab(data), -1); return TRUE; }
 SHORTCUT(sc_up)         { UNUSED; tab_up(current_tab(data)); return TRUE; }
 SHORTCUT(sc_location)   { UNUSED; path_edit_start(data); return TRUE; }
 SHORTCUT(sc_hidden)     { UNUSED; toggle_hidden(((SfWindow *)data)->app); return TRUE; }
@@ -6897,7 +6691,7 @@ SHORTCUT(sc_action)
 SHORTCUT(sc_goto_tab)
 {
     (void)w;
-    select_tab(tab_at(data, g_variant_get_int32(args)));
+    select_tab(tab_numbered(data, g_variant_get_int32(args) + 1));
     return TRUE;
 }
 
@@ -6992,25 +6786,6 @@ static void glyph_draw(GtkDrawingArea *area, cairo_t *cr, int w, int h, gpointer
 
     const double s = 9, x = (w - s) / 2.0, y = (h - s) / 2.0;
     switch (glyph) {
-    case GLYPH_MINIMIZE:
-        cairo_move_to(cr, x + 0.75, y + s - 0.75);
-        cairo_line_to(cr, x + s - 0.75, y + s - 0.75);
-        break;
-    case GLYPH_MAXIMIZE: {
-        GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(area));
-        if (GTK_IS_WINDOW(root) && gtk_window_is_maximized(GTK_WINDOW(root))) {
-            /* restore: two overlapping frames */
-            cairo_rectangle(cr, x + 0.75, y + 2.75, s - 3.5, s - 3.5);
-            cairo_move_to(cr, x + 2.75, y + 2.75);
-            cairo_line_to(cr, x + 2.75, y + 0.75);
-            cairo_line_to(cr, x + s - 0.75, y + 0.75);
-            cairo_line_to(cr, x + s - 0.75, y + s - 2.75);
-            cairo_line_to(cr, x + s - 2.75, y + s - 2.75);
-        } else {
-            cairo_rectangle(cr, x + 0.75, y + 0.75, s - 1.5, s - 1.5);
-        }
-        break;
-    }
     case GLYPH_CLOSE:
         cairo_move_to(cr, x + 0.75, y + 0.75);
         cairo_line_to(cr, x + s - 0.75, y + s - 0.75);
@@ -7078,69 +6853,20 @@ static GtkWidget *glyph_new(Glyph glyph)
     return area;
 }
 
-static void on_minimize(GtkButton *b, SfWindow *st) { (void)b; gtk_window_minimize(st->window); }
-static void on_close(GtkButton *b, SfWindow *st)    { (void)b; gtk_window_close(st->window); }
 static void on_up(GtkButton *b, SfWindow *st)       { (void)b; tab_up(current_tab(st)); }
 
 static GtkWidget *glyph_new_close(void) { return glyph_new(GLYPH_CLOSE); }
 
-static void on_maximize(GtkButton *b, SfWindow *st)
+/* a button on the title bar, styled as stack-ui's window buttons */
+static GtkWidget *title_button(Glyph glyph, const char *hint, GCallback cb, SfWindow *st)
 {
-    (void)b;
-    if (gtk_window_is_maximized(st->window))
-        gtk_window_unmaximize(st->window);
-    else
-        gtk_window_maximize(st->window);
-}
-
-/*
- * Switching full screen or maximized can make the compositor hand keyboard
- * focus to another surface (a panel or the desktop) a few milliseconds later.
- * When the window loses focus right after such a switch, ask for it back.
- */
-static void on_window_state_changed(GObject *obj, GParamSpec *pspec, SfWindow *st)
-{
-    (void)obj; (void)pspec;
-    st->state_changed_at = g_get_monotonic_time();
-    /* the title bar stays in full screen; the window buttons have nothing to do */
-    gtk_widget_set_visible(st->wbuttons, !gtk_window_is_fullscreen(st->window));
-}
-
-static void on_active_changed(GObject *obj, GParamSpec *pspec, SfWindow *st)
-{
-    (void)obj; (void)pspec;
-    if (!gtk_window_is_active(st->window) &&
-        g_get_monotonic_time() - st->state_changed_at < G_USEC_PER_SEC)
-        gtk_window_present(st->window);
-}
-
-static void on_maximized_changed(GObject *obj, GParamSpec *pspec, SfWindow *st)
-{
-    (void)obj; (void)pspec;
-    gtk_widget_queue_draw(st->max_glyph);
-    /* the button restores when maximized: say so in its title bar hint */
-    GtkWidget *button = gtk_widget_get_parent(st->max_glyph);
-    const char *hint = gtk_window_is_maximized(st->window) ? "Restore" : "Maximize";
-    g_object_set_data(G_OBJECT(button), "sf-hint", (gpointer)hint);
-    if (st->hint_owner == button)
-        hint_show(st, button, hint);
-}
-
-static GtkWidget *title_button(Glyph glyph, const char *hint, GCallback cb,
-                               SfWindow *st, GtkWidget **glyph_out)
-{
-    GtkWidget *area = glyph_new(glyph);
     GtkWidget *button = gtk_button_new();
-    gtk_button_set_child(GTK_BUTTON(button), area);
+    gtk_button_set_child(GTK_BUTTON(button), glyph_new(glyph));
     gtk_widget_add_css_class(button, "flat");
-    gtk_widget_add_css_class(button, "sf-wbutton");
-    if (glyph == GLYPH_CLOSE)
-        gtk_widget_add_css_class(button, "sf-wclose");
+    gtk_widget_add_css_class(button, "stack-ui-wbutton");
     gtk_widget_set_focusable(button, FALSE);
     g_signal_connect(button, "clicked", cb, st);
     hint_attach(st, button, hint);
-    if (glyph_out)
-        *glyph_out = area;
     return button;
 }
 
@@ -7156,7 +6882,7 @@ static void build_titlebar(SfWindow *st)
     gtk_size_group_add_widget(group, st->sidebar);
     g_object_unref(group);
 
-    st->up = title_button(GLYPH_UP, "Back (Alt+←)", G_CALLBACK(on_up), st, NULL);
+    st->up = title_button(GLYPH_UP, "Back (Alt+←)", G_CALLBACK(on_up), st);
     gtk_widget_add_css_class(st->up, "sf-back");
     gtk_widget_set_sensitive(st->up, FALSE);
     gtk_widget_set_hexpand(st->up, TRUE);
@@ -7204,44 +6930,15 @@ static void build_titlebar(SfWindow *st)
     gtk_widget_set_hexpand(path_area, TRUE);
     gtk_box_append(GTK_BOX(path_area), st->path_stack);
 
-    /* application name on the right, next to the window buttons */
-    GtkWidget *app_name = gtk_label_new("StackFolder");
-    gtk_widget_set_margin_end(app_name, 8);
-    gtk_widget_add_css_class(app_name, "sf-appname");
     static char *version_info;
     if (!version_info)
         version_info = g_strdup_printf("StackFolder %s · GTK %u.%u.%u", VERSION,
                                        gtk_get_major_version(), gtk_get_minor_version(),
                                        gtk_get_micro_version());
-    hint_attach(st, app_name, version_info);
-
-    st->hint_label = gtk_label_new("");
-    gtk_widget_set_margin_end(st->hint_label, 12);
-    gtk_label_set_ellipsize(GTK_LABEL(st->hint_label), PANGO_ELLIPSIZE_MIDDLE);
-    gtk_label_set_max_width_chars(GTK_LABEL(st->hint_label), 60);
-    gtk_widget_add_css_class(st->hint_label, "sf-appname");
-    gtk_widget_set_visible(st->hint_label, FALSE);
-
-    GtkWidget *buttons = st->wbuttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_box_append(GTK_BOX(buttons), title_button(GLYPH_MINIMIZE, "Minimize",
-                                                  G_CALLBACK(on_minimize), st, NULL));
-    gtk_box_append(GTK_BOX(buttons), title_button(GLYPH_MAXIMIZE, "Maximize",
-                                                  G_CALLBACK(on_maximize), st, &st->max_glyph));
-    gtk_box_append(GTK_BOX(buttons), title_button(GLYPH_CLOSE, "Close",
-                                                  G_CALLBACK(on_close), st, NULL));
-
-    GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_box_append(GTK_BOX(bar), st->title_pad);
-    gtk_box_append(GTK_BOX(bar), path_area);
-    gtk_box_append(GTK_BOX(bar), st->hint_label);
-    gtk_box_append(GTK_BOX(bar), app_name);
-    gtk_box_append(GTK_BOX(bar), buttons);
-
     /* drag to move, double-click to maximize, right-click for labwc's window menu */
-    GtkWidget *handle = gtk_window_handle_new();
-    gtk_window_handle_set_child(GTK_WINDOW_HANDLE(handle), bar);
-    gtk_widget_add_css_class(handle, "sf-titlebar");
-    st->titlebar = handle;
+    st->titlebar = stack_ui_titlebar_new(st->window, "StackFolder", version_info);
+    stack_ui_titlebar_set_start(st->titlebar, st->title_pad);
+    stack_ui_titlebar_set_title_widget(st->titlebar, path_area);
     /*
      * It goes in the window's content, above the body, both on one opaque
      * background. As GTK's own title bar the two would meet mid-pixel at
@@ -7252,32 +6949,18 @@ static void build_titlebar(SfWindow *st)
     GtkWidget *none = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_visible(none, FALSE);
     gtk_window_set_titlebar(st->window, none);
-
-    g_signal_connect(st->window, "notify::maximized", G_CALLBACK(on_maximized_changed), st);
-    g_signal_connect(st->window, "notify::maximized", G_CALLBACK(on_window_state_changed), st);
-    g_signal_connect(st->window, "notify::fullscreened", G_CALLBACK(on_window_state_changed), st);
-    g_signal_connect(st->window, "notify::is-active", G_CALLBACK(on_active_changed), st);
 }
 
 /* ------------------------------------------------------------------ */
 /* Window                                                             */
 
 static const char *css =
-    ".sf-sidebar { background: var(--st-frame); }"
-    ".sf-sidebar scrolledwindow, .sf-sidebar viewport, .sf-sidebar list"
-    "  { background: transparent; }"
-    ".sf-sidebar row { padding: 7px 0; margin: 2px 4px; border-radius: 6px; color: var(--st-text-dim); }"
-    ".sf-sidebar .sf-parked { margin-bottom: 4px; }"
-    ".sf-sidebar .sf-dropline { background: var(--st-text-strong); border-radius: 1px; }"
-    ".sf-sidebar :drop(active) { box-shadow: none; }"
-    /* no backgrounds: hovered and selected icons are just drawn bright white */
-    ".sf-sidebar row, .sf-sidebar row:hover, .sf-sidebar row:selected,"
-    ".sf-sidebar row:selected:hover, .sf-sidebar row:focus"
-    "  { background: none; box-shadow: none; outline: none; }"
-    ".sf-sidebar row:hover, .sf-sidebar row:selected { color: var(--st-text-strong); }"
-    ".sf-sidebar .sf-add { margin: 0 4px 2px; padding: 2px 0 6px; min-height: 0;"
-    "  border-radius: 6px; color: var(--st-text-dim); }"
-    ".sf-sidebar .sf-add:hover { background: none; box-shadow: none; color: var(--st-text-strong); }"
+    /* the tab bar is stack-ui's: our icons are smaller than StackTerm's
+     * tiles, so a little more padding; the first one level with the first
+     * file row: the list's padding (8px) and cell padding (12px) put that
+     * row's middle lower than the first tab's (row margin 2px, padding 7px) */
+    ".stack-ui-tabbar.sf-sidebar row { padding: 7px 0; }"
+    ".sf-sidebar .stack-ui-tabs { margin-top: 10px; }"
     /* our own frame in the labwc theme's colour */
     "window.csd, .sf-frame { border-radius: 8px; }"
     "window.csd.maximized, window.csd.fullscreen, window.csd.tiled,"
@@ -7303,16 +6986,7 @@ static const char *css =
     "window.maximized .sf-content, window.tiled .sf-content { border-radius: 8px 0 0 0; }"
     "window.fullscreen .sf-content { border-radius: 0; }"
     /* title bar */
-    ".sf-titlebar { background: var(--st-frame); min-height: 29px; }"
-    ".sf-appname { font-family: var(--st-font-ui); font-size: var(--st-size-label); color: var(--st-text-dim); }"
-    ".sf-appname:backdrop { color: var(--st-text-backdrop); }"
-    ".sf-wbutton { min-width: 30px; min-height: 29px; padding: 0; margin: 0;"
-    "  border-radius: 0; color: var(--st-text); background: none; box-shadow: none; }"
-    ".sf-wbutton:backdrop { color: var(--st-text-backdrop); }"
-    ".sf-wbutton:hover { background: var(--st-frame-hover); }"
-    ".sf-wclose:hover { background: var(--st-danger); color: var(--st-danger-fill-text); }"
-    ".sf-back { min-width: 26px; }"
-    ".sf-back:disabled { color: var(--st-text-disabled); }"
+    ".stack-ui-wbutton.sf-back { min-width: 26px; }"
     ".sf-path { font-family: var(--st-font-ui); font-size: var(--st-size-label); font-weight: bold;"
     "  color: var(--st-text);"
     "  padding: 3px 8px; border-radius: 5px; }"
@@ -7362,7 +7036,7 @@ static const char *css =
     ".sf-colgrip:hover > box { background: var(--st-text-faint); }"
     ".sf-drop { background: var(--st-drop); border-radius: 5px; }"
     ".sf-list > listview > row.sf-drop { background: var(--st-drop); }"
-    ".sf-sidebar row.sf-drop { color: var(--st-text-strong); background: var(--st-drop); }"
+    ".stack-ui-tabbar.sf-sidebar row.sf-drop { color: var(--st-text-strong); background: var(--st-drop); }"
     ".sf-dim { color: var(--st-text-muted); }"
     ".sf-list > listview > row:selected .sf-dim { color: var(--st-text-body); }"  /* readable on the blue */
     ".sf-link { font-style: italic; }"
@@ -7503,77 +7177,21 @@ static SfWindow *window_new(GtkApplication *app)
     g_signal_connect(st->window, "destroy", G_CALLBACK(on_close_request), st);
     st->monitor = g_volume_monitor_get();
 
-    /* tab strip */
-    st->list = GTK_LIST_BOX(gtk_list_box_new());
-    st->parked = GTK_LIST_BOX(gtk_list_box_new());
-    /* SINGLE, not BROWSE: one list must be able to have nothing selected */
-    gtk_list_box_set_selection_mode(st->list, GTK_SELECTION_SINGLE);
-    gtk_list_box_set_selection_mode(st->parked, GTK_SELECTION_SINGLE);
-    g_signal_connect(st->list, "row-selected", G_CALLBACK(on_row_selected), st);
-    g_signal_connect(st->parked, "row-selected", G_CALLBACK(on_row_selected), st);
-    gtk_widget_set_valign(GTK_WIDGET(st->parked), GTK_ALIGN_END);
-    gtk_widget_add_css_class(GTK_WIDGET(st->parked), "sf-parked");
-
-    GtkWidget *add = st->add = gtk_button_new();
-    gtk_button_set_child(GTK_BUTTON(add), glyph_new(GLYPH_PLUS));
-    gtk_widget_add_css_class(add, "flat");
-    gtk_widget_add_css_class(add, "sf-add");
-    gtk_widget_set_focusable(add, FALSE);
-    g_signal_connect(add, "clicked", G_CALLBACK(on_add_clicked), st);
-    hint_attach(st, add, "New tab (Ctrl+T)");
-
-    /* the tabs at the top, the + button right below the last one */
-    GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_box_append(GTK_BOX(column), GTK_WIDGET(st->list));
-    gtk_box_append(GTK_BOX(column), add);
-    /* level the first tab's icon with the first file row: the list's
-     * padding (8px) and cell padding (12px) put that row's middle lower than
-     * the first tab's (row margin 2px, padding 7px) */
-    gtk_widget_set_margin_top(column, 10);
-
-    GtkWidget *scroller = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
-                                   GTK_POLICY_NEVER, GTK_POLICY_EXTERNAL);
-    GtkWidget *placed = top_box_new(column);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), placed);
-    gtk_widget_set_vexpand(scroller, TRUE);
-
-    GtkWidget *inner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_box_append(GTK_BOX(inner), scroller);
-    gtk_box_append(GTK_BOX(inner), GTK_WIDGET(st->parked));
-
-    /* the drop line floats over the icons while a tab is dragged */
-    st->drop_line = gtk_drawing_area_new();
-    gtk_widget_add_css_class(st->drop_line, "sf-dropline");
-    gtk_widget_set_size_request(st->drop_line, -1, 2);
-    gtk_widget_set_valign(st->drop_line, GTK_ALIGN_START);
-    gtk_widget_set_margin_start(st->drop_line, 8);
-    gtk_widget_set_margin_end(st->drop_line, 8);
-    gtk_widget_set_can_target(st->drop_line, FALSE);
-    gtk_widget_set_visible(st->drop_line, FALSE);
-
-    st->sidebar_area = gtk_overlay_new();
-    gtk_overlay_set_child(GTK_OVERLAY(st->sidebar_area), inner);
-    gtk_overlay_add_overlay(GTK_OVERLAY(st->sidebar_area), st->drop_line);
-    gtk_widget_set_vexpand(st->sidebar_area, TRUE);
-
-    GtkDropTarget *drop = gtk_drop_target_new(GTK_TYPE_LIST_BOX_ROW, GDK_ACTION_MOVE);
-    g_signal_connect(drop, "motion", G_CALLBACK(on_drop_motion), st);
-    g_signal_connect(drop, "enter", G_CALLBACK(on_drop_motion), st);
-    g_signal_connect(drop, "leave", G_CALLBACK(on_drop_leave), st);
-    g_signal_connect(drop, "drop", G_CALLBACK(on_drop), st);
-    gtk_widget_add_controller(st->sidebar_area, GTK_EVENT_CONTROLLER(drop));
-
-    st->sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    /* the tab bar; its row padding and top margin are ours (see css) */
+    static const StackUiTabBarCallbacks tab_callbacks = {
+        .selected = on_tab_selected,
+        .close = on_tab_close,
+        .add = on_tab_add,
+        .menu = on_tab_menu,
+        .moved = on_tabs_moved,
+        .pinned = on_tab_pinned,
+        .can_pin = on_can_pin,
+    };
+    st->sidebar = stack_ui_tabbar_new(&tab_callbacks, st);
     gtk_widget_add_css_class(st->sidebar, "sf-sidebar");
-    gtk_widget_set_size_request(st->sidebar, 44, -1);
-    gtk_box_append(GTK_BOX(st->sidebar), st->sidebar_area);
-    build_menu(st);
-
-    GtkGesture *middle = gtk_gesture_click_new();
-    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(middle), GDK_BUTTON_MIDDLE);
-    g_signal_connect(middle, "pressed", G_CALLBACK(on_sidebar_middle), st);
-    gtk_widget_add_controller(st->sidebar, GTK_EVENT_CONTROLLER(middle));
+    stack_ui_tabbar_add_action(st->sidebar, "reset", on_tab_reset);
+    stack_ui_tabbar_add_action(st->sidebar, "unmount", on_tab_unmount);
+    hint_attach(st, stack_ui_tabbar_get_add_button(st->sidebar), "New tab (Ctrl+T)");
 
     /* one page per tab */
     st->stack = GTK_STACK(gtk_stack_new());

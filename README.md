@@ -118,7 +118,7 @@ installed.
 | Ctrl+W                      | Close window                        |
 | Ctrl+PgUp / Ctrl+PgDn       | Previous / next tab                 |
 | Ctrl+Shift+PgUp / PgDn      | Move tab up / down                  |
-| Alt+1 … Alt+9               | Go to tab 1–9                       |
+| Alt+1 … Alt+9               | Go to the folder tab with that number |
 | Ctrl+L                      | Edit the location                   |
 | Alt+← / Alt+↑ / Backspace   | Back: close the last folder bar     |
 | Enter / double-click        | Open folder in a new bar, or file   |
@@ -132,14 +132,23 @@ installed.
 
 ## Tabs
 
-Home and the file system root stay at the top: they can't be moved, parked
-or closed. Drag any other tab icon to reorder it; drop it in the empty space
+A folder tab shows a folder with a number in it; the number stays when the
+tab moves, and Alt+number goes to it. The desktop, documents, downloads,
+music, pictures, public, templates and videos folders (as set in
+`~/.config/user-dirs.dirs`), `/mnt` and `/media` show their own icon instead.
+
+Home and the file system root stay at the top: they can't be moved, parked,
+unpinned or closed. Pin a folder tab from its menu, or by dragging it in
+among the pins, to keep it below them: a pinned folder opens at every start
+(they are kept in `~/.stack/stackfolder/pinned`), isn't parked or closed,
+and Back to start takes it to that folder. Unpin it from its menu, or drag
+it out of the pins. Drag any other tab icon to reorder it; drop it in the empty space
 at the bottom to park it, or drag a parked tab up among the others to unpark it.
 Middle-click a tab icon to park it (or unpark it); Shift+middle-click closes
 it. Middle-click empty sidebar space for a new tab. Double-click a tab to
 close its folder bars and return to its starting folder. Right-click a tab
-icon for Move to top / up / down / to bottom, Park, Back to start,
-Unmount (or Eject, for media) and Close tab. Hover a tab icon to see its name
+icon for Park, Pin (or Unpin), Back to start, Unmount (or Eject, for media),
+Close tab, and Move to top / up / down / to bottom. Hover a tab icon to see its name
 and current folder on the right of the title bar.
 
 ## File manager service
